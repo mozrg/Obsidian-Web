@@ -398,82 +398,85 @@
     </div>
   </div>
 
-  <!-- ==================== GOOGLE AI STUDIO MODAL (Ctrl+J) ==================== -->
-  <div id="aiModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Google AI Studio — Чат и генерация артов">
-    <div class="modal-card modal-ai">
-      <div class="ai-modal-head">
-        <div>
-          <h2 class="modal-title" style="margin:0">✦ Google AI Studio</h2>
-          <p class="ai-modal-sub">Gemini для геймдизайна Spirebound и генерация артов Nano Banana</p>
-        </div>
-        <button type="button" id="closeAiModalBtn" class="icon-btn" aria-label="Закрыть">✕</button>
+  <!-- ==================== DOCKABLE REAL AI CHAT & ART DRAWER (Ctrl+J) ==================== -->
+  <aside id="aiDrawer" class="ai-drawer hidden" aria-label="Чат с Google AI Studio">
+    <div class="ai-drawer-head">
+      <div class="ai-drawer-title-row">
+        <span class="ai-brand-badge">✦ Gemini</span>
+        <select id="aiTextModelSelect" class="ai-select ai-select-compact" aria-label="Модель чата">
+          <option value="gemini-helium">Helium (Быстрый)</option>
+          <option value="gemini-3.5-flash-lite">3.5 Flash-Lite (Молния)</option>
+          <option value="gemini-4-neon">4 Neon (Мощный)</option>
+        </select>
       </div>
-
-      <div id="aiKeyBanner" class="ai-key-banner hidden">
-        <div><strong>Нужен ключ в Vercel:</strong> добавьте переменную <code>GEMINI_API_KEY</code> в <strong>Vercel → Settings → Environment Variables</strong> и сделайте Redeploy (ключ никогда не хранится в Git).</div>
-        <div class="ai-session-key-row">
-          <input id="aiSessionKeyInput" type="password" placeholder="Или временно вставьте ключ только на эту сессию браузера..." />
-          <button type="button" id="saveSessionKeyBtn" class="btn-secondary">Применить</button>
-        </div>
+      <div class="ai-drawer-actions">
+        <button type="button" id="aiNewChatBtn" class="btn-ghost ai-head-btn" title="Начать новый диалог">+ Новый</button>
+        <button type="button" id="aiWideToggleBtn" class="icon-btn icon-btn-sm" title="Расширить панель">⤢</button>
+        <button type="button" id="closeAiDrawerBtn" class="icon-btn icon-btn-sm" aria-label="Закрыть чат" title="Закрыть (Esc)">✕</button>
       </div>
+    </div>
 
-      <div class="ai-tabs" role="tablist">
-        <button type="button" role="tab" class="ai-tab active" data-ai-tab="chat">Чат по заметке (Gemini Helium)</button>
-        <button type="button" role="tab" class="ai-tab" data-ai-tab="image">Генератор артов (Nano Banana)</button>
+    <div class="ai-drawer-tabs" role="tablist">
+      <button type="button" role="tab" class="ai-tab active" data-ai-tab="chat">💬 Чат</button>
+      <button type="button" role="tab" class="ai-tab" data-ai-tab="image">🎨 Арты (Nano Banana)</button>
+    </div>
+
+    <div id="aiKeyBanner" class="ai-key-banner hidden">
+      <div><strong>Добавьте ключ в Vercel:</strong> <code>GEMINI_API_KEY</code> в <strong>Settings → Environment Variables</strong> + Redeploy.</div>
+      <div class="ai-session-key-row">
+        <input id="aiSessionKeyInput" type="password" placeholder="Или вставьте ключ на эту сессию браузера..." />
+        <button type="button" id="saveSessionKeyBtn" class="btn-secondary">Ок</button>
       </div>
+    </div>
 
-      <!-- AI CHAT TAB -->
-      <div id="aiTabChat" class="ai-tab-panel">
-        <div class="ai-chips">
-          <button type="button" class="ai-chip" data-ai-preset="Придумай 5 новых идей для этого раздела в стиле Spirebound">5 идей</button>
-          <button type="button" class="ai-chip" data-ai-preset="Структурируй и улучши текущую заметку в чистом Obsidian Markdown">Улучшить заметку</button>
-          <button type="button" class="ai-chip" data-ai-preset="Набросай модульную архитектуру и пример Luau-кода для Roblox по этой заметке">Luau для Roblox</button>
-          <button type="button" class="ai-chip" data-ai-preset="Придумай 3 уникальных узла древа навыков и квест разблокировки подкласса">Древо навыков</button>
-        </div>
-        <textarea id="aiChatInput" class="ai-textarea" rows="3" placeholder="Спросите Gemini про Spirebound, баланс классов, реликвии или код Roblox..."></textarea>
-        <div class="ai-controls-row">
-          <label class="ai-check-label">
+    <!-- REAL MULTI-TURN CHAT TAB -->
+    <div id="aiTabChat" class="ai-chat-layout">
+      <div id="aiChatMessages" class="ai-chat-messages" role="log" aria-live="polite"></div>
+
+      <div class="ai-composer">
+        <div class="ai-composer-meta">
+          <label class="ai-context-pill" title="Отправлять текст текущей открытой заметки вместе с сообщением">
             <input type="checkbox" id="aiIncludeNoteCheck" checked />
-            <span>Учитывать открытую заметку</span>
+            <span>Контекст: <strong id="aiContextNoteName">—</strong></span>
           </label>
-          <button type="button" id="aiChatSendBtn" class="btn-primary">Отправить</button>
+          <span class="ai-enter-hint">Enter — отправить • Shift+Enter — перенос</span>
         </div>
-        <div id="aiChatError" class="auth-error hidden"></div>
-        <div id="aiChatResultBox" class="ai-result-box hidden">
-          <div id="aiChatOutput" class="md-preview ai-output-scroll"></div>
-          <div class="ai-result-actions">
-            <button type="button" id="aiCopyTextBtn" class="btn-secondary">Копировать</button>
-            <button type="button" id="aiInsertNoteBtn" class="btn-primary">+ Вставить в заметку</button>
-          </div>
-        </div>
-      </div>
-
-      <!-- AI IMAGE GENERATOR TAB -->
-      <div id="aiTabImage" class="ai-tab-panel hidden">
-        <textarea id="aiImagePromptInput" class="ai-textarea" rows="4" placeholder="Вставьте промпт персонажа из папки «Промпты» или опишите арт..."></textarea>
-        <div class="ai-image-options">
-          <select id="aiImageModelSelect" class="ai-select" aria-label="Модель генерации">
-            <option value="gemini-nano-banana-2.1">Nano Banana 2.1 (Баланс)</option>
-            <option value="gemini-3.1-flash-lite-image">Nano Banana 2 Lite (Быстро)</option>
-            <option value="gemini-nano-banana-3">Nano Banana 3 (Paid, Макс.)</option>
-          </select>
-          <div class="ai-ratios" role="radiogroup" aria-label="Соотношение сторон">
-            <button type="button" class="ai-ratio-btn active" data-ratio="1:1">1:1 Иконка</button>
-            <button type="button" class="ai-ratio-btn" data-ratio="3:4">3:4 Карточка</button>
-            <button type="button" class="ai-ratio-btn" data-ratio="16:9">16:9 Обложка</button>
-          </div>
-          <button type="button" id="aiImageGenBtn" class="btn-primary">✦ Сгенерировать</button>
-        </div>
-        <div id="aiImageError" class="auth-error hidden"></div>
-        <div id="aiImageResultBox" class="ai-image-result hidden">
-          <img id="aiGeneratedImg" class="ai-generated-img" alt="Сгенерированный концепт-арт Spirebound" />
-          <div class="ai-result-actions">
-            <button type="button" id="aiDownloadImgBtn" class="btn-primary">Скачать PNG</button>
-          </div>
+        <div class="ai-composer-row">
+          <textarea
+            id="aiChatInput"
+            class="ai-chat-input"
+            rows="1"
+            placeholder="Напишите сообщение Gemini..."
+            aria-label="Сообщение для Gemini"
+          ></textarea>
+          <button type="button" id="aiChatSendBtn" class="ai-send-btn" title="Отправить (Enter)" aria-label="Отправить">↑</button>
+          <button type="button" id="aiChatStopBtn" class="ai-stop-btn hidden" title="Остановить генерацию" aria-label="Остановить">■</button>
         </div>
       </div>
     </div>
-  </div>
+
+    <!-- NANO BANANA ART GENERATOR TAB -->
+    <div id="aiTabImage" class="ai-image-layout hidden">
+      <div class="ai-image-form">
+        <textarea id="aiImagePromptInput" class="ai-textarea" rows="4" placeholder="Вставьте промпт персонажа из папки «Промпты» или опишите арт..."></textarea>
+        <div class="ai-image-options">
+          <select id="aiImageModelSelect" class="ai-select" aria-label="Модель генерации">
+            <option value="gemini-nano-banana-2.1">Nano Banana 2.1</option>
+            <option value="gemini-3.1-flash-lite-image">Nano Banana 2 Lite</option>
+            <option value="gemini-nano-banana-3">Nano Banana 3 (Paid)</option>
+          </select>
+          <div class="ai-ratios" role="radiogroup" aria-label="Соотношение сторон">
+            <button type="button" class="ai-ratio-btn active" data-ratio="1:1">1:1</button>
+            <button type="button" class="ai-ratio-btn" data-ratio="3:4">3:4</button>
+            <button type="button" class="ai-ratio-btn" data-ratio="16:9">16:9</button>
+          </div>
+          <button type="button" id="aiImageGenBtn" class="btn-primary">✦ Создать</button>
+        </div>
+        <div id="aiImageError" class="auth-error hidden"></div>
+      </div>
+      <div id="aiArtGallery" class="ai-art-gallery"></div>
+    </div>
+  </aside>
 
   <!-- ==================== CLOUD STORAGE INFO MODAL ==================== -->
   <div id="storageInfoModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Настройка облачного мультиплеера Vercel">

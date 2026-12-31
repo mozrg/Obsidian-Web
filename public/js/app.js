@@ -24,6 +24,7 @@ const PREF_NAME_KEY = 'spirebound_user_name';
 const PREF_COLOR_KEY = 'spirebound_user_color';
 const VAULT_CACHE_KEY = 'spirebound_vault_cache_v3';
 const SESSION_AI_KEY = 'spirebound_session_gemini_key';
+const AI_CHAT_STORAGE_KEY = 'spirebound_ai_chat_history_v1';
 const SYNC_ACTIVE_MS = 650;
 const SYNC_IDLE_MS = 2400;
 const SAVE_DEBOUNCE_MS = 180;
@@ -71,8 +72,11 @@ const state = {
   aiConfigured: false,
   aiTab: 'chat',
   aiAspectRatio: '1:1',
-  aiLastText: '',
-  aiLastImageUrl: ''
+  aiMessages: [],
+  aiInteractionId: null,
+  aiStreaming: false,
+  aiAbortController: null,
+  aiArtGallery: []
 };
 
 let graph = null;
@@ -208,28 +212,27 @@ const el = {
   shortcutsModal: document.getElementById('shortcutsModal'),
   closeShortcutsBtn: document.getElementById('closeShortcutsBtn'),
 
-  aiModal: document.getElementById('aiModal'),
-  closeAiModalBtn: document.getElementById('closeAiModalBtn'),
+  aiDrawer: document.getElementById('aiDrawer'),
+  closeAiDrawerBtn: document.getElementById('closeAiDrawerBtn'),
+  aiNewChatBtn: document.getElementById('aiNewChatBtn'),
+  aiWideToggleBtn: document.getElementById('aiWideToggleBtn'),
+  aiTextModelSelect: document.getElementById('aiTextModelSelect'),
   aiKeyBanner: document.getElementById('aiKeyBanner'),
   aiSessionKeyInput: document.getElementById('aiSessionKeyInput'),
   saveSessionKeyBtn: document.getElementById('saveSessionKeyBtn'),
   aiTabChat: document.getElementById('aiTabChat'),
   aiTabImage: document.getElementById('aiTabImage'),
+  aiChatMessages: document.getElementById('aiChatMessages'),
+  aiContextNoteName: document.getElementById('aiContextNoteName'),
   aiChatInput: document.getElementById('aiChatInput'),
   aiIncludeNoteCheck: document.getElementById('aiIncludeNoteCheck'),
   aiChatSendBtn: document.getElementById('aiChatSendBtn'),
-  aiChatError: document.getElementById('aiChatError'),
-  aiChatResultBox: document.getElementById('aiChatResultBox'),
-  aiChatOutput: document.getElementById('aiChatOutput'),
-  aiCopyTextBtn: document.getElementById('aiCopyTextBtn'),
-  aiInsertNoteBtn: document.getElementById('aiInsertNoteBtn'),
+  aiChatStopBtn: document.getElementById('aiChatStopBtn'),
   aiImagePromptInput: document.getElementById('aiImagePromptInput'),
   aiImageModelSelect: document.getElementById('aiImageModelSelect'),
   aiImageGenBtn: document.getElementById('aiImageGenBtn'),
   aiImageError: document.getElementById('aiImageError'),
-  aiImageResultBox: document.getElementById('aiImageResultBox'),
-  aiGeneratedImg: document.getElementById('aiGeneratedImg'),
-  aiDownloadImgBtn: document.getElementById('aiDownloadImgBtn'),
+  aiArtGallery: document.getElementById('aiArtGallery'),
 
   toast: document.getElementById('toast')
 };
@@ -1660,6 +1663,7 @@ function renderAll(fromRemote = false) {
   renderPresenceAndActivity();
   renderChangeInspector();
   updateUndoRedoButtons();
+  updateAiContextBadge();
   graph?.sync(state.notes, getActiveNote(), state.onlineUsers);
 }
 
@@ -2980,10 +2984,14 @@ window.addEventListener('keydown', (e) => {
     return;
   }
 
-  // Open Google AI Studio: Ctrl+J
+  // Toggle Google AI Studio chat drawer: Ctrl+J
   if (mod && !e.shiftKey && code === 'KeyJ') {
     e.preventDefault();
-    openAiModal({ tab: 'chat' });
+    if (!el.aiDrawer.classList.contains('hidden')) {
+      el.aiDrawer.classList.add('hidden');
+    } else {
+      openAiModal({ tab: 'chat' });
+    }
     return;
   }
 
@@ -3082,7 +3090,7 @@ window.addEventListener('keydown', (e) => {
     el.newNoteModal.classList.add('hidden');
     el.storageInfoModal.classList.add('hidden');
     el.shortcutsModal.classList.add('hidden');
-    el.aiModal.classList.add('hidden');
+    el.aiDrawer.classList.add('hidden');
     closeConfirm();
     if (state.inspectedActivity && !isInNoteEditor) {
       state.inspectedActivity = null;
@@ -3095,10 +3103,42 @@ window.addEventListener('keydown', (e) => {
 });
 
 // ============================================================================
-// Google AI Studio Integration (Chat + Nano Banana Image Generator)
+// Real Multi-Turn Streaming AI Chat & Nano Banana Art Drawer
 // ============================================================================
 function getSessionAiKey() {
   return sessionStorage.getItem(SESSION_AI_KEY) || '';
+}
+
+function loadAiChatHistory() {
+  try {
+    const raw = localStorage.getItem(AI_CHAT_STORAGE_KEY);
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed.messages)) state.aiMessages = parsed.messages.slice(-40);
+    if (typeof parsed.interactionId === 'string') state.aiInteractionId = parsed.interactionId;
+  } catch {
+    // ignore
+  }
+}
+
+function saveAiChatHistory() {
+  try {
+    localStorage.setItem(
+      AI_CHAT_STORAGE_KEY,
+      JSON.stringify({
+        messages: state.aiMessages.slice(-40),
+        interactionId: state.aiInteractionId
+      })
+    );
+  } catch {
+    // ignore
+  }
+}
+
+function updateAiContextBadge() {
+  if (!el.aiContextNoteName) return;
+  const note = getActiveNote();
+  el.aiContextNoteName.textContent = note?.title || 'нет заметки';
 }
 
 function setAiTab(tab) {
@@ -3110,9 +3150,108 @@ function setAiTab(tab) {
   el.aiTabImage.classList.toggle('hidden', tab !== 'image');
 }
 
+function renderAiChatMessages(scrollToBottom = true) {
+  if (!state.aiMessages.length) {
+    el.aiChatMessages.innerHTML = `
+      <div class="ai-empty-state">
+        <p class="ai-empty-title">Чем помочь по Spirebound?</p>
+        <p class="ai-empty-sub">Я вижу открытую заметку и помню весь наш диалог. Любой ответ можно в 1 клик вставить в заметку.</p>
+        <div class="ai-chips">
+          <button type="button" class="ai-chip" data-ai-preset="Придумай 4 новых игровых режима для Spirebound (помимо базового штурма Шпиля): Порча, ТД, Рейд мировых боссов и ещё один оригинальный">Придумай режимы игры</button>
+          <button type="button" class="ai-chip" data-ai-preset="Разбери текущую заметку, предложи улучшения и новые идеи в стиле Spirebound">Улучшить текущую заметку</button>
+          <button type="button" class="ai-chip" data-ai-preset="Придумай 5 синергирующих реликвий под 4-слойную систему Spirebound">5 реликвий-синергий</button>
+          <button type="button" class="ai-chip" data-ai-preset="Напиши чистую архитектуру и модульный Luau-скрипт для Roblox по этой заметке">Luau-код для Roblox</button>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  el.aiChatMessages.innerHTML = state.aiMessages
+    .map((m, idx) => {
+      const timeStr = m.ts
+        ? new Date(m.ts).toLocaleTimeString('ru-RU', { hour: '2-digit', minute: '2-digit' })
+        : '';
+
+      if (m.role === 'user') {
+        return `
+          <div class="chat-msg user" data-msg-idx="${idx}">
+            <div class="chat-msg-head">
+              <span>${escapeHtml(m.author || state.user?.name || 'Вы')}</span>
+              <span>${timeStr}</span>
+            </div>
+            <div class="chat-bubble">${escapeHtml(m.text)}</div>
+          </div>
+        `;
+      }
+
+      if (m.error) {
+        return `
+          <div class="chat-msg assistant" data-msg-idx="${idx}">
+            <div class="chat-msg-head"><span>✦ Gemini</span><span>${timeStr}</span></div>
+            <div class="chat-bubble error">${escapeHtml(m.error)}</div>
+          </div>
+        `;
+      }
+
+      const bodyHtml = m.text
+        ? `${renderMarkdown(m.text, state.notes)}${m.streaming ? '<span class="chat-cursor"></span>' : ''}`
+        : `<div class="chat-streaming-status"><span class="status-dot status-dot-sync"></span><span>${escapeHtml(m.status || 'Печатает...')}</span></div>`;
+
+      const actionsHtml =
+        !m.streaming && m.text
+          ? `<div class="chat-msg-actions">
+              <button type="button" class="chat-act-btn primary" data-insert-msg="${idx}">+ В заметку</button>
+              <button type="button" class="chat-act-btn" data-copy-msg="${idx}">Копировать</button>
+            </div>`
+          : '';
+
+      return `
+        <div class="chat-msg assistant" data-msg-idx="${idx}">
+          <div class="chat-msg-head">
+            <span>✦ Gemini${m.model ? ` (${escapeHtml(m.model.replace('gemini-', ''))})` : ''}</span>
+            <span>${timeStr}</span>
+          </div>
+          <div class="chat-bubble md-preview">${bodyHtml}</div>
+          ${actionsHtml}
+        </div>
+      `;
+    })
+    .join('');
+
+  if (scrollToBottom) {
+    el.aiChatMessages.scrollTop = el.aiChatMessages.scrollHeight;
+  }
+}
+
+function renderAiArtGallery() {
+  if (!state.aiArtGallery.length) {
+    el.aiArtGallery.innerHTML =
+      '<div class="empty-muted" style="padding:8px 2px">Здесь появятся сгенерированные концепт-арты этой сессии. Можно запускать прямо из папки «Промпты» кнопкой «✦ Сгенерировать арт».</div>';
+    return;
+  }
+  el.aiArtGallery.innerHTML = state.aiArtGallery
+    .map(
+      (item, idx) => `
+        <div class="ai-art-card">
+          <img class="ai-generated-img" src="${item.url}" alt="Концепт-арт Spirebound" />
+          <div class="ai-art-caption">${escapeHtml(item.prompt)}</div>
+          <div class="ai-result-actions">
+            <button type="button" class="btn-ghost" data-del-art="${idx}">Удалить</button>
+            <button type="button" class="btn-primary" data-dl-art="${idx}">Скачать PNG</button>
+          </div>
+        </div>
+      `
+    )
+    .join('');
+}
+
 async function openAiModal({ tab = 'chat', imagePrompt = '', autoGenerate = false } = {}) {
   setAiTab(tab);
-  el.aiModal.classList.remove('hidden');
+  updateAiContextBadge();
+  renderAiChatMessages(true);
+  renderAiArtGallery();
+  el.aiDrawer.classList.remove('hidden');
 
   if (imagePrompt) {
     el.aiImagePromptInput.value = imagePrompt.trim();
@@ -3134,34 +3273,104 @@ async function openAiModal({ tab = 'chat', imagePrompt = '', autoGenerate = fals
   else if (!autoGenerate) el.aiImagePromptInput.focus();
 }
 
-async function runAiChat() {
-  const prompt = el.aiChatInput.value.trim();
-  if (!prompt) return;
-  el.aiChatError.classList.add('hidden');
-  el.aiChatSendBtn.disabled = true;
-  el.aiChatSendBtn.textContent = 'Думает...';
+function setStreamingUi(streaming) {
+  state.aiStreaming = streaming;
+  el.aiChatSendBtn.classList.toggle('hidden', streaming);
+  el.aiChatStopBtn.classList.toggle('hidden', !streaming);
+  el.aiChatInput.disabled = streaming;
+}
 
+async function sendAiChatMessage(overridePrompt = '') {
+  if (state.aiStreaming) return;
+  const prompt = (overridePrompt || el.aiChatInput.value).trim();
+  if (!prompt) return;
+
+  el.aiChatInput.value = '';
+  el.aiChatInput.style.height = 'auto';
+
+  const priorHistory = state.aiMessages
+    .filter((m) => !m.error && m.text)
+    .map((m) => ({ role: m.role, text: m.text }));
+
+  const userMsg = {
+    role: 'user',
+    author: state.user?.name || 'Вы',
+    text: prompt,
+    ts: Date.now()
+  };
+  const assistantMsg = {
+    role: 'assistant',
+    model: el.aiTextModelSelect.value,
+    text: '',
+    status: 'Подключение к Gemini...',
+    streaming: true,
+    ts: Date.now()
+  };
+
+  state.aiMessages.push(userMsg, assistantMsg);
+  renderAiChatMessages(true);
+  setStreamingUi(true);
+
+  const controller = new AbortController();
+  state.aiAbortController = controller;
   const note = getActiveNote();
+
+  let rafScheduled = false;
+  const scheduleRender = () => {
+    if (rafScheduled) return;
+    rafScheduled = true;
+    requestAnimationFrame(() => {
+      rafScheduled = false;
+      renderAiChatMessages(true);
+    });
+  };
+
   try {
-    const res = await api.aiGenerate(
+    await api.aiChatStream(
       {
-        mode: 'chat',
         prompt,
+        model: el.aiTextModelSelect.value,
+        previousInteractionId: state.aiInteractionId,
+        history: priorHistory,
         noteTitle: note?.title || '',
         noteContent: note?.content || '',
         includeNoteContext: el.aiIncludeNoteCheck.checked
       },
-      getSessionAiKey()
+      {
+        sessionKey: getSessionAiKey(),
+        signal: controller.signal,
+        onEvent: (ev) => {
+          if (ev.type === 'status' && ev.text) {
+            assistantMsg.status = ev.text;
+            scheduleRender();
+          } else if (ev.type === 'delta' && ev.text) {
+            assistantMsg.text += ev.text;
+            scheduleRender();
+          } else if (ev.type === 'error') {
+            assistantMsg.error = ev.error || 'Ошибка ответа Gemini';
+          } else if (ev.type === 'done') {
+            if (ev.interactionId) state.aiInteractionId = ev.interactionId;
+          }
+        }
+      }
     );
-    state.aiLastText = res.text || '';
-    el.aiChatOutput.innerHTML = renderMarkdown(state.aiLastText, state.notes);
-    el.aiChatResultBox.classList.remove('hidden');
+
+    if (!assistantMsg.text && !assistantMsg.error) {
+      assistantMsg.error = 'Пустой ответ от модели. Попробуйте отправить ещё раз.';
+    }
   } catch (err) {
-    el.aiChatError.textContent = err.message || 'Ошибка AI';
-    el.aiChatError.classList.remove('hidden');
+    if (err.name === 'AbortError') {
+      if (!assistantMsg.text) assistantMsg.text = '*(генерация остановлена)*';
+    } else {
+      assistantMsg.error = err.message || 'Ошибка соединения с AI';
+    }
   } finally {
-    el.aiChatSendBtn.disabled = false;
-    el.aiChatSendBtn.textContent = 'Отправить';
+    assistantMsg.streaming = false;
+    state.aiAbortController = null;
+    setStreamingUi(false);
+    saveAiChatHistory();
+    renderAiChatMessages(true);
+    el.aiChatInput.focus();
   }
 }
 
@@ -3182,32 +3391,52 @@ async function runAiImageGeneration() {
       },
       getSessionAiKey()
     );
-    state.aiLastImageUrl = res.imageDataUrl;
-    el.aiGeneratedImg.src = res.imageDataUrl;
-    el.aiImageResultBox.classList.remove('hidden');
+    state.aiArtGallery.unshift({
+      url: res.imageDataUrl,
+      prompt,
+      model: res.model,
+      ts: Date.now()
+    });
+    renderAiArtGallery();
+    showToast('Арт сгенерирован!');
   } catch (err) {
     el.aiImageError.textContent = err.message || 'Ошибка генерации изображения';
     el.aiImageError.classList.remove('hidden');
   } finally {
     el.aiImageGenBtn.disabled = false;
-    el.aiImageGenBtn.textContent = '✦ Сгенерировать';
+    el.aiImageGenBtn.textContent = '✦ Создать';
   }
 }
 
-el.aiStudioBtn.addEventListener('click', () => openAiModal({ tab: 'chat' }));
-el.closeAiModalBtn.addEventListener('click', () => el.aiModal.classList.add('hidden'));
-el.aiModal.addEventListener('click', (e) => {
-  if (e.target === el.aiModal) el.aiModal.classList.add('hidden');
+loadAiChatHistory();
+
+el.aiStudioBtn.addEventListener('click', () => {
+  if (!el.aiDrawer.classList.contains('hidden')) {
+    el.aiDrawer.classList.add('hidden');
+  } else {
+    openAiModal({ tab: 'chat' });
+  }
 });
+el.closeAiDrawerBtn.addEventListener('click', () => el.aiDrawer.classList.add('hidden'));
+el.aiWideToggleBtn.addEventListener('click', () => el.aiDrawer.classList.toggle('wide'));
+el.aiNewChatBtn.addEventListener('click', () => {
+  if (state.aiAbortController) state.aiAbortController.abort();
+  state.aiMessages = [];
+  state.aiInteractionId = null;
+  saveAiChatHistory();
+  renderAiChatMessages(true);
+  el.aiChatInput.focus();
+  showToast('Начат новый диалог');
+});
+el.aiTextModelSelect.addEventListener('change', () => {
+  // Reset server interaction chain when switching models so history transfers cleanly
+  state.aiInteractionId = null;
+});
+
 document.querySelectorAll('.ai-tab').forEach((btn) => {
   btn.addEventListener('click', () => setAiTab(btn.dataset.aiTab));
 });
-document.querySelectorAll('.ai-chip').forEach((chip) => {
-  chip.addEventListener('click', () => {
-    el.aiChatInput.value = chip.dataset.aiPreset;
-    el.aiChatInput.focus();
-  });
-});
+
 document.querySelectorAll('.ai-ratio-btn').forEach((btn) => {
   btn.addEventListener('click', () => {
     state.aiAspectRatio = btn.dataset.ratio;
@@ -3216,6 +3445,7 @@ document.querySelectorAll('.ai-ratio-btn').forEach((btn) => {
     );
   });
 });
+
 el.saveSessionKeyBtn.addEventListener('click', () => {
   const k = el.aiSessionKeyInput.value.trim();
   if (!k) return;
@@ -3224,43 +3454,92 @@ el.saveSessionKeyBtn.addEventListener('click', () => {
   el.aiKeyBanner.classList.add('hidden');
   showToast('Ключ применён для текущей сессии браузера');
 });
-el.aiChatSendBtn.addEventListener('click', runAiChat);
+
+el.aiChatSendBtn.addEventListener('click', () => sendAiChatMessage());
+el.aiChatStopBtn.addEventListener('click', () => state.aiAbortController?.abort());
+
+el.aiChatInput.addEventListener('input', () => {
+  el.aiChatInput.style.height = 'auto';
+  el.aiChatInput.style.height = Math.min(140, el.aiChatInput.scrollHeight) + 'px';
+});
 el.aiChatInput.addEventListener('keydown', (e) => {
-  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+  if (e.key === 'Enter' && !e.shiftKey) {
     e.preventDefault();
-    runAiChat();
+    sendAiChatMessage();
   }
 });
-el.aiCopyTextBtn.addEventListener('click', () => {
-  if (!state.aiLastText) return;
-  navigator.clipboard?.writeText(state.aiLastText).then(() => showToast('Ответ скопирован')).catch(() => {});
+
+// Delegated clicks inside Chat Messages (starter chips, + В заметку, Копировать, [[wikilinks]])
+el.aiChatMessages.addEventListener('click', (e) => {
+  const chip = e.target.closest('[data-ai-preset]');
+  if (chip) {
+    sendAiChatMessage(chip.dataset.aiPreset);
+    return;
+  }
+
+  const copyCodeBtn = e.target.closest('[data-copy-code]');
+  if (copyCodeBtn) {
+    const codeText = copyCodeBtn.closest('.code-wrap')?.querySelector('code')?.textContent || '';
+    navigator.clipboard?.writeText(codeText).then(() => showToast('Код скопирован')).catch(() => {});
+    return;
+  }
+
+  const copyBtn = e.target.closest('[data-copy-msg]');
+  if (copyBtn) {
+    const msg = state.aiMessages[Number(copyBtn.dataset.copyMsg)];
+    if (msg?.text) {
+      navigator.clipboard?.writeText(msg.text).then(() => showToast('Ответ скопирован')).catch(() => {});
+    }
+    return;
+  }
+
+  const insertBtn = e.target.closest('[data-insert-msg]');
+  if (insertBtn) {
+    const msg = state.aiMessages[Number(insertBtn.dataset.insertMsg)];
+    const note = getActiveNote();
+    if (!note || !msg?.text) return;
+    const prevContent = note.content;
+    pushUndoSnapshot(note, true);
+    const trimmed = (note.content || '').replace(/\s+$/, '');
+    note.content = trimmed ? `${trimmed}\n\n${msg.text}` : msg.text;
+    note.updatedAt = Date.now();
+    el.markdownEditor.value = note.content;
+    renderAll(false);
+    state.dirtyNoteId = note.id;
+    flushPendingSave('edited', {
+      logActivity: true,
+      diffBaseContent: prevContent,
+      diffBaseTitle: note.title
+    });
+    showToast(`Добавлено в «${note.title}» • Ctrl+Z отмена`);
+    return;
+  }
+
+  const wl = e.target.closest('[data-wikilink]');
+  if (wl) {
+    e.preventDefault();
+    openOrCreateNoteByTitle(wl.dataset.wikilink);
+  }
 });
-el.aiInsertNoteBtn.addEventListener('click', () => {
-  const note = getActiveNote();
-  if (!note || !state.aiLastText) return;
-  const prevContent = note.content;
-  pushUndoSnapshot(note, true);
-  const trimmed = (note.content || '').replace(/\s+$/, '');
-  note.content = trimmed ? `${trimmed}\n\n${state.aiLastText}` : state.aiLastText;
-  note.updatedAt = Date.now();
-  el.markdownEditor.value = note.content;
-  el.aiModal.classList.add('hidden');
-  renderAll(false);
-  state.dirtyNoteId = note.id;
-  flushPendingSave('edited', {
-    logActivity: true,
-    diffBaseContent: prevContent,
-    diffBaseTitle: note.title
-  });
-  showToast('Ответ AI добавлен в заметку');
-});
+
+// Art gallery actions
 el.aiImageGenBtn.addEventListener('click', runAiImageGeneration);
-el.aiDownloadImgBtn.addEventListener('click', () => {
-  if (!state.aiLastImageUrl) return;
-  const a = document.createElement('a');
-  a.href = state.aiLastImageUrl;
-  a.download = `spirebound-art-${Date.now()}.png`;
-  a.click();
+el.aiArtGallery.addEventListener('click', (e) => {
+  const dlBtn = e.target.closest('[data-dl-art]');
+  if (dlBtn) {
+    const item = state.aiArtGallery[Number(dlBtn.dataset.dlArt)];
+    if (!item) return;
+    const a = document.createElement('a');
+    a.href = item.url;
+    a.download = `spirebound-art-${item.ts}.png`;
+    a.click();
+    return;
+  }
+  const delBtn = e.target.closest('[data-del-art]');
+  if (delBtn) {
+    state.aiArtGallery.splice(Number(delBtn.dataset.delArt), 1);
+    renderAiArtGallery();
+  }
 });
 
 // Resume instant sync when user switches back to this browser tab

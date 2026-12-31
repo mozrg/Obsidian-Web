@@ -94,5 +94,49 @@ export const api = {
       headers,
       body: JSON.stringify(payload)
     });
+  },
+  async aiChatStream(payload, { sessionKey = '', signal, onEvent } = {}) {
+    const headers = {
+      'Content-Type': 'application/json',
+      ...(sessionKey ? { 'X-Gemini-Key': sessionKey } : {})
+    };
+    const resp = await fetch('/api/ai', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers,
+      body: JSON.stringify({ ...payload, mode: 'chat' }),
+      signal
+    });
+
+    const contentType = resp.headers.get('content-type') || '';
+    if (!resp.ok || !contentType.includes('text/event-stream')) {
+      const data = await resp.json().catch(() => ({}));
+      throw new Error(data.error || `HTTP ${resp.status}`);
+    }
+
+    const reader = resp.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split('\n');
+      buffer = lines.pop() || '';
+
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line.startsWith('data:')) continue;
+        const jsonStr = line.slice(5).trim();
+        if (!jsonStr || jsonStr === '[DONE]') continue;
+        try {
+          const ev = JSON.parse(jsonStr);
+          if (onEvent) onEvent(ev);
+        } catch {
+          // ignore malformed partial chunk
+        }
+      }
+    }
   }
 };
