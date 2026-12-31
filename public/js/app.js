@@ -1,13 +1,22 @@
 import { api } from './api.js';
 import {
+  addChildBlockInside,
+  deleteBlockByPath,
   escapeHtml,
+  extractBlockFromParent,
   extractHeadings,
   extractTags,
   extractWikilinks,
-  parseBlocks,
+  flattenBlockTree,
+  getBlockPreviewLabel,
+  getNodeByPath,
+  moveBlockByPath,
+  parseBlockTree,
   renderBlockHtml,
+  renderInline,
   renderMarkdown,
-  replaceBlockInContent
+  replaceBlockInContent,
+  toggleContainerFold
 } from './markdown.js';
 import { KnowledgeGraph } from './graph.js';
 
@@ -33,11 +42,13 @@ const state = {
   viewMode: 'live', // 'live' | 'source' | 'read' | 'graph'
   rightTab: 'live',
   collapsedFolders: new Set(),
-  blocks: [],
-  editingBlockIndex: null,
+  blockTree: [],
+  flatBlocks: [],
+  editingBlockPath: null,
   editingBlockInitialRaw: null,
   activeInlineTextarea: null,
-  highlightedBlockIndex: null,
+  highlightedBlockPath: null,
+  suppressClickUntil: 0,
   inspectedActivity: null,
   historyByNote: new Map(),
   lastHistoryPushTs: 0,
@@ -276,7 +287,7 @@ function updateUndoRedoButtons() {
 
 function applyHistorySnapshot(note, targetSnap, label) {
   const prevContent = note.content;
-  state.editingBlockIndex = null;
+  state.editingBlockPath = null;
   state.editingBlockInitialRaw = null;
   state.activeInlineTextarea = null;
 
@@ -286,7 +297,6 @@ function applyHistorySnapshot(note, targetSnap, label) {
   note.updatedAt = Date.now();
   note.updatedBy = state.user?.name || '';
 
-  // Find which line changed so we can highlight/scroll directly to it
   const oldLines = (prevContent || '').split('\n');
   const newLines = (note.content || '').split('\n');
   let diffLine = targetSnap.cursorLine || 1;
@@ -304,9 +314,9 @@ function applyHistorySnapshot(note, targetSnap, label) {
   showToast(label);
 
   if (state.viewMode === 'live') {
-    const idx = findBlockIndexForLine(diffLine);
-    if (idx !== -1) {
-      flashAndScrollBlock(idx);
+    const path = findBlockPathForLine(diffLine);
+    if (path) {
+      flashAndScrollBlock(path);
     }
   }
 }
@@ -352,18 +362,16 @@ function getCursorLine() {
     const pos = el.markdownEditor.selectionStart || 0;
     return el.markdownEditor.value.slice(0, pos).split('\n').length;
   }
-  if (
-    state.viewMode === 'live' &&
-    state.editingBlockIndex !== null &&
-    state.blocks[state.editingBlockIndex]
-  ) {
-    const blk = state.blocks[state.editingBlockIndex];
-    const ta = state.activeInlineTextarea;
-    if (ta) {
-      const relLines = ta.value.slice(0, ta.selectionStart || 0).split('\n').length - 1;
-      return blk.startLine + 1 + relLines;
+  if (state.viewMode === 'live' && state.editingBlockPath !== null) {
+    const blk = getNodeByPath(state.blockTree, state.editingBlockPath);
+    if (blk) {
+      const ta = state.activeInlineTextarea;
+      if (ta) {
+        const relLines = ta.value.slice(0, ta.selectionStart || 0).split('\n').length - 1;
+        return blk.startLine + 1 + relLines;
+      }
+      return blk.startLine + 1;
     }
-    return blk.startLine + 1;
   }
   return 1;
 }
@@ -626,7 +634,7 @@ async function runSyncNow() {
       if (state.saveInFlight === 0 && seqAtStart >= state.lastMutationSeq) {
         applyRemoteNotes(res.notes, Number(res.version || 0), Number(res.resetEpoch || 1));
       }
-    } else if (state.viewMode === 'live' && state.editingBlockIndex === null) {
+    } else if (state.viewMode === 'live' && state.editingBlockPath === null) {
       updateLivePeerHighlights();
     }
 
@@ -683,7 +691,7 @@ function applyRemoteNotes(remoteNotes, remoteVersion, remoteEpoch) {
 
   if (!state.notes.find((n) => n.id === state.activeNoteId)) {
     state.activeNoteId = state.notes[0]?.id || null;
-    state.editingBlockIndex = null;
+    state.editingBlockPath = null;
   }
 
   renderAll(true);
@@ -699,11 +707,11 @@ function selectNote(id, { preserveInspector = false } = {}) {
     flushPendingSave();
   }
   state.activeNoteId = id;
-  state.editingBlockIndex = null;
+  state.editingBlockPath = null;
   state.editingBlockInitialRaw = null;
   state.activeInlineTextarea = null;
   if (!preserveInspector) {
-    state.highlightedBlockIndex = null;
+    state.highlightedBlockPath = null;
     state.inspectedActivity = null;
     renderChangeInspector();
   }
@@ -845,7 +853,7 @@ function askDeleteNote(id) {
         persistLocalCache();
         if (state.activeNoteId === id) {
           state.activeNoteId = state.notes[0]?.id || null;
-          state.editingBlockIndex = null;
+          state.editingBlockPath = null;
         }
         renderAll(false);
         showToast(`Удалена заметка «${note.title}»`);
@@ -858,7 +866,8 @@ function askDeleteNote(id) {
 }
 
 // ============================================================================
-// Single-Pane Obsidian Live Preview Block Editor
+// ============================================================================
+// Single-Pane Obsidian Live Preview — Recursive Nested Blocks & Drag-and-Drop
 // ============================================================================
 function getPeersOnActiveNote() {
   const active = getActiveNote();
@@ -875,83 +884,144 @@ function findPeersForBlock(block, peers) {
   });
 }
 
+function renderActionCluster(block) {
+  if (block.type === 'frontmatter') {
+    return `
+      <div class="block-actions">
+        <button type="button" class="block-act-btn" data-edit-block="${escapeHtml(block.path)}" title="Редактировать свойства">✎</button>
+      </div>
+    `;
+  }
+  const unnestBtn =
+    block.depth > 0
+      ? `<button type="button" class="block-act-btn" data-unnest-block="${escapeHtml(block.path)}" title="Вынести блок наружу">↗</button>`
+      : '';
+  return `
+    <div class="block-actions">
+      <button type="button" class="block-act-btn nest" data-nest-block="${escapeHtml(block.path)}" title="Добавить вложенный блок внутрь">+ Внутрь</button>
+      ${unnestBtn}
+      <button type="button" class="block-act-btn" data-edit-block="${escapeHtml(block.path)}" title="Редактировать блок">✎</button>
+      <button type="button" class="block-act-btn del" data-delete-block="${escapeHtml(block.path)}" title="Удалить блок">🗑</button>
+    </div>
+  `;
+}
+
+function renderBlockTreeNode(block, noteTitleSet, peers) {
+  const isEditing = state.editingBlockPath === block.path;
+  const isHighlighted = state.highlightedBlockPath === block.path;
+  const isFm = block.type === 'frontmatter';
+
+  // For containers, only show peer badge on container header if no child specifically owns that line
+  const blockPeers = block.isContainer
+    ? peers.filter((p) => (p.cursorLine || 1) === block.startLine + 1)
+    : findPeersForBlock(block, peers);
+  const primaryPeer = blockPeers[0] || null;
+  const peerClass = primaryPeer ? ' has-peer' : '';
+  const hlClass = isHighlighted ? ' diff-highlight' : '';
+  const peerStyle = primaryPeer ? ` style="--peer-color:${escapeHtml(primaryPeer.color)}"` : '';
+  const peerBadge = primaryPeer
+    ? `<span class="block-peer-badge" style="background:${escapeHtml(primaryPeer.color)}">${escapeHtml(primaryPeer.name)}${primaryPeer.isTyping ? ' • печатает' : ''}</span>`
+    : '';
+
+  if (isEditing) {
+    const kindClass =
+      block.type === 'h1' || block.type === 'h2' || block.type === 'h3'
+        ? `kind-${block.type}`
+        : '';
+    return `
+      <div class="live-block editing${peerClass}" data-block-path="${escapeHtml(block.path)}"${peerStyle}>
+        ${peerBadge}
+        <textarea class="block-editor-textarea ${kindClass}" data-inline-editor="${escapeHtml(block.path)}" spellcheck="false">${escapeHtml(block.raw)}</textarea>
+        <div class="block-editor-bar">
+          <span>Esc / Ctrl+Enter — готово • Ctrl+Z отмена • Ctrl+B/I/L</span>
+          <div class="block-editor-actions">
+            ${!isFm ? `<button type="button" class="block-del-inline-btn" data-delete-block="${escapeHtml(block.path)}" title="Удалить блок (Ctrl+Shift+Backspace)">Удалить</button>` : ''}
+            <button type="button" class="block-done-btn" data-finish-block="${escapeHtml(block.path)}">Готово</button>
+          </div>
+        </div>
+      </div>
+    `;
+  }
+
+  // Recursive nested Container Block (Block-in-Block!)
+  if (block.isContainer) {
+    const folded = block.fold === '-';
+    const childCount = (block.children || []).length;
+    const childrenHtml = folded
+      ? ''
+      : `
+        <div class="container-children">
+          ${(block.children || []).map((child) => renderBlockTreeNode(child, noteTitleSet, peers)).join('')}
+          <button type="button" class="container-add-child-btn" data-nest-block="${escapeHtml(block.path)}">+ Добавить блок внутрь</button>
+        </div>
+      `;
+
+    return `
+      <div class="live-block is-container callout-${escapeHtml(block.calloutType)}${peerClass}${hlClass}" data-block-path="${escapeHtml(block.path)}" data-is-container="1"${peerStyle}>
+        ${peerBadge}
+        <div class="container-head">
+          <button type="button" class="block-drag-handle" data-drag-handle="${escapeHtml(block.path)}" title="Зажмите и перетащите весь контейнер">⋮⋮</button>
+          <button type="button" class="container-fold-btn" data-toggle-fold="${escapeHtml(block.path)}" title="${folded ? 'Развернуть' : 'Свернуть'}">${folded ? '▸' : '▾'}</button>
+          <span class="container-title-text">${renderInline(block.title || block.calloutType.toUpperCase(), noteTitleSet)}</span>
+          ${folded && childCount > 0 ? `<span class="container-count-pill">${childCount}</span>` : ''}
+          ${renderActionCluster(block)}
+        </div>
+        ${childrenHtml}
+      </div>
+    `;
+  }
+
+  const rendered = renderBlockHtml(block, noteTitleSet);
+  const handleHtml = isFm
+    ? ''
+    : `<button type="button" class="block-drag-handle" data-drag-handle="${escapeHtml(block.path)}" title="Зажмите и перетащите блок">⋮⋮</button>`;
+
+  return `
+    <div class="live-block${isFm ? ' is-frontmatter' : ''}${peerClass}${hlClass}" data-block-path="${escapeHtml(block.path)}"${peerStyle}>
+      ${peerBadge}
+      ${handleHtml}
+      ${renderActionCluster(block)}
+      <div class="live-block-rendered">${rendered}</div>
+    </div>
+  `;
+}
+
 function renderLiveDocument(fromRemote = false) {
   const note = getActiveNote();
   if (!note) {
     el.liveBlocksContainer.innerHTML = '';
-    state.blocks = [];
+    state.blockTree = [];
+    state.flatBlocks = [];
     return;
   }
 
-  // If user is actively editing a block and a remote update arrives on this note,
-  // avoid wiping the active textarea mid-keystroke.
-  if (fromRemote && state.editingBlockIndex !== null && state.activeInlineTextarea) {
+  if (fromRemote && state.editingBlockPath !== null && state.activeInlineTextarea) {
     updateLivePeerHighlights();
     return;
   }
 
-  const blocks = parseBlocks(note.content);
-  state.blocks = blocks;
+  state.blockTree = parseBlockTree(note.content);
+  state.flatBlocks = flattenBlockTree(state.blockTree);
   const noteTitleSet = new Set(state.notes.map((n) => (n.title || '').toLowerCase()));
   const peers = getPeersOnActiveNote();
 
-  if (blocks.length === 0) {
+  if (state.blockTree.length === 0) {
     el.liveBlocksContainer.innerHTML =
       '<div class="empty-muted" style="padding:12px 0">Пустая заметка. Нажмите ниже, чтобы начать писать.</div>';
     return;
   }
 
-  el.liveBlocksContainer.innerHTML = blocks
-    .map((block, idx) => {
-      const isEditing = state.editingBlockIndex === idx;
-      const isHighlighted = state.highlightedBlockIndex === idx;
-      const blockPeers = findPeersForBlock(block, peers);
-      const primaryPeer = blockPeers[0] || null;
-      const peerClass = primaryPeer ? ' has-peer' : '';
-      const hlClass = isHighlighted ? ' diff-highlight' : '';
-      const peerStyle = primaryPeer ? ` style="--peer-color:${escapeHtml(primaryPeer.color)}"` : '';
-      const peerBadge = primaryPeer
-        ? `<span class="block-peer-badge" style="background:${escapeHtml(primaryPeer.color)}">${escapeHtml(primaryPeer.name)}${primaryPeer.isTyping ? ' • печатает' : ''}</span>`
-        : '';
-
-      if (isEditing) {
-        const kindClass =
-          block.type === 'h1' || block.type === 'h2' || block.type === 'h3'
-            ? `kind-${block.type}`
-            : '';
-        return `
-          <div class="live-block editing${peerClass}" data-block-index="${idx}"${peerStyle}>
-            ${peerBadge}
-            <textarea class="block-editor-textarea ${kindClass}" data-inline-editor="${idx}" spellcheck="false">${escapeHtml(block.raw)}</textarea>
-            <div class="block-editor-bar">
-              <span>Esc / Ctrl+Enter — готово • Ctrl+Z отмена • Ctrl+B/I/L формат</span>
-              <div class="block-editor-actions">
-                <button type="button" class="block-done-btn" data-finish-block="${idx}">Готово</button>
-              </div>
-            </div>
-          </div>
-        `;
-      }
-
-      const rendered = renderBlockHtml(block, noteTitleSet);
-      return `
-        <div class="live-block${peerClass}${hlClass}" data-block-index="${idx}"${peerStyle}>
-          ${peerBadge}
-          <button type="button" class="block-edit-btn" data-edit-block="${idx}" title="Редактировать блок" aria-label="Редактировать блок">✎</button>
-          <div class="live-block-rendered">${rendered}</div>
-        </div>
-      `;
-    })
+  el.liveBlocksContainer.innerHTML = state.blockTree
+    .map((block) => renderBlockTreeNode(block, noteTitleSet, peers))
     .join('');
 
-  if (state.editingBlockIndex !== null) {
-    const ta = el.liveBlocksContainer.querySelector(
-      `textarea[data-inline-editor="${state.editingBlockIndex}"]`
-    );
+  if (state.editingBlockPath !== null) {
+    const escapedPath = state.editingBlockPath.replace(/"/g, '\\"');
+    const ta = el.liveBlocksContainer.querySelector(`textarea[data-inline-editor="${escapedPath}"]`);
     state.activeInlineTextarea = ta;
     if (ta) {
       autoSizeTextarea(ta);
-      wireInlineTextarea(ta, state.editingBlockIndex);
+      wireInlineTextarea(ta, state.editingBlockPath);
     }
   } else {
     state.activeInlineTextarea = null;
@@ -964,12 +1034,14 @@ function updateLivePeerHighlights() {
   const peers = getPeersOnActiveNote();
   const blockEls = el.liveBlocksContainer.querySelectorAll('.live-block');
   blockEls.forEach((node) => {
-    const idx = Number(node.dataset.blockIndex);
-    const block = state.blocks[idx];
+    const p = node.dataset.blockPath;
+    const block = getNodeByPath(state.blockTree, p);
     if (!block) return;
-    const blockPeers = findPeersForBlock(block, peers);
+    const blockPeers = block.isContainer
+      ? peers.filter((u) => (u.cursorLine || 1) === block.startLine + 1)
+      : findPeersForBlock(block, peers);
     const primary = blockPeers[0] || null;
-    const existingBadge = node.querySelector('.block-peer-badge');
+    const existingBadge = Array.from(node.children).find((c) => c.classList?.contains('block-peer-badge'));
     if (primary) {
       node.classList.add('has-peer');
       node.style.setProperty('--peer-color', primary.color);
@@ -992,9 +1064,9 @@ function updateLivePeerHighlights() {
   });
 }
 
-function startEditingBlock(index, cursorAtEnd = true) {
-  if (state.viewMode !== 'live') return;
-  if (state.editingBlockIndex === index && state.activeInlineTextarea) {
+function startEditingBlock(blockPath, cursorAtEnd = true) {
+  if (state.viewMode !== 'live' || !blockPath) return;
+  if (state.editingBlockPath === blockPath && state.activeInlineTextarea) {
     state.activeInlineTextarea.focus();
     return;
   }
@@ -1003,12 +1075,14 @@ function startEditingBlock(index, cursorAtEnd = true) {
 
   const note = getActiveNote();
   if (!note) return;
-  state.blocks = parseBlocks(note.content);
-  if (index < 0 || index >= state.blocks.length) return;
+  state.blockTree = parseBlockTree(note.content);
+  state.flatBlocks = flattenBlockTree(state.blockTree);
+  const block = getNodeByPath(state.blockTree, blockPath);
+  if (!block) return;
 
   pushUndoSnapshot(note, true);
-  state.editingBlockIndex = index;
-  state.editingBlockInitialRaw = state.blocks[index].raw;
+  state.editingBlockPath = blockPath;
+  state.editingBlockInitialRaw = block.raw;
   renderLiveDocument(false);
 
   const ta = state.activeInlineTextarea;
@@ -1022,9 +1096,9 @@ function startEditingBlock(index, cursorAtEnd = true) {
 }
 
 function commitActiveBlockIfNeeded(rerender = true) {
-  if (state.editingBlockIndex === null) return;
+  if (state.editingBlockPath === null) return;
   const note = getActiveNote();
-  const block = state.blocks[state.editingBlockIndex];
+  const block = getNodeByPath(state.blockTree, state.editingBlockPath);
   const ta = state.activeInlineTextarea;
 
   if (note && block && ta && (ta.value !== block.raw || ta.value.trim() === '')) {
@@ -1034,14 +1108,13 @@ function commitActiveBlockIfNeeded(rerender = true) {
     el.markdownEditor.value = note.content;
     scheduleSave('edited');
   } else if (note) {
-    // Drop unused pre-edit snapshot if user closed the block without making any edits
     const hist = getNoteHistory(note.id);
     if (hist.undo.length > 0 && snapshotsEqual(hist.undo[hist.undo.length - 1], makeSnapshot(note))) {
       hist.undo.pop();
     }
   }
 
-  state.editingBlockIndex = null;
+  state.editingBlockPath = null;
   state.editingBlockInitialRaw = null;
   state.activeInlineTextarea = null;
   state.isTyping = false;
@@ -1052,6 +1125,110 @@ function commitActiveBlockIfNeeded(rerender = true) {
     renderSideMetadata();
     graph?.sync(state.notes, getActiveNote(), state.onlineUsers);
   }
+}
+
+function applyBlockMutation(nextContent, toastMsg, highlightPath = null) {
+  const note = getActiveNote();
+  if (!note || nextContent === null || nextContent === undefined) return;
+  state.editingBlockPath = null;
+  state.editingBlockInitialRaw = null;
+  state.activeInlineTextarea = null;
+  state.highlightedBlockPath = highlightPath;
+
+  note.content = nextContent;
+  note.updatedAt = Date.now();
+  note.updatedBy = state.user?.name || '';
+  el.markdownEditor.value = note.content;
+
+  renderAll(false);
+  scheduleSave('edited');
+  if (toastMsg) showToast(toastMsg);
+}
+
+function handleDeleteBlock(blockPath) {
+  const note = getActiveNote();
+  if (!note || !blockPath) return;
+  if (state.editingBlockPath === blockPath) {
+    state.editingBlockPath = null;
+    state.editingBlockInitialRaw = null;
+    state.activeInlineTextarea = null;
+  } else {
+    commitActiveBlockIfNeeded(false);
+  }
+  pushUndoSnapshot(note, true);
+  const next = deleteBlockByPath(note.content, blockPath);
+  if (next === null) {
+    showToast('Этот блок нельзя удалить');
+    return;
+  }
+  applyBlockMutation(next, 'Блок удалён • Ctrl+Z чтобы вернуть');
+}
+
+function handleAddChildInside(targetPath) {
+  commitActiveBlockIfNeeded(false);
+  const note = getActiveNote();
+  if (!note || !targetPath) return;
+  pushUndoSnapshot(note, true);
+  const res = addChildBlockInside(note.content, targetPath, 'Новый вложенный блок');
+  if (!res) {
+    showToast('Сюда нельзя вложить блок');
+    return;
+  }
+  note.content = res.content;
+  note.updatedAt = Date.now();
+  note.updatedBy = state.user?.name || '';
+  el.markdownEditor.value = note.content;
+
+  state.blockTree = parseBlockTree(note.content);
+  state.flatBlocks = flattenBlockTree(state.blockTree);
+  state.editingBlockPath = res.newChildPath;
+  state.editingBlockInitialRaw = 'Новый вложенный блок';
+  renderAll(false);
+
+  const ta = state.activeInlineTextarea;
+  if (ta) {
+    ta.focus();
+    ta.select();
+    ta.scrollIntoView({ block: 'nearest' });
+  }
+  scheduleSave('edited');
+}
+
+function handleUnnestBlock(childPath) {
+  commitActiveBlockIfNeeded(false);
+  const note = getActiveNote();
+  if (!note || !childPath) return;
+  pushUndoSnapshot(note, true);
+  const next = extractBlockFromParent(note.content, childPath);
+  if (!next) return;
+  applyBlockMutation(next, 'Блок вынесен из контейнера • Ctrl+Z отмена');
+}
+
+function handleToggleFold(containerPath) {
+  commitActiveBlockIfNeeded(false);
+  const note = getActiveNote();
+  if (!note || !containerPath) return;
+  const next = toggleContainerFold(note.content, containerPath);
+  if (!next) return;
+  note.content = next;
+  note.updatedAt = Date.now();
+  el.markdownEditor.value = note.content;
+  renderLiveDocument(false);
+  scheduleSave('edited');
+}
+
+function handleDropBlock(sourcePath, targetPath, position) {
+  commitActiveBlockIfNeeded(false);
+  const note = getActiveNote();
+  if (!note) return;
+  pushUndoSnapshot(note, true);
+  const next = moveBlockByPath(note.content, sourcePath, targetPath, position);
+  if (!next || next === note.content) return;
+  const msg =
+    position === 'inside'
+      ? 'Блок вложен внутрь • Ctrl+Z отмена'
+      : 'Блок перемещён • Ctrl+Z отмена';
+  applyBlockMutation(next, msg);
 }
 
 function appendNewBlockAndEdit(initialText = '') {
@@ -1066,44 +1243,43 @@ function appendNewBlockAndEdit(initialText = '') {
   note.updatedAt = Date.now();
   el.markdownEditor.value = note.content;
 
-  state.blocks = parseBlocks(note.content);
-  const lastIdx = state.blocks.length - 1;
-  state.editingBlockIndex = lastIdx;
+  state.blockTree = parseBlockTree(note.content);
+  state.flatBlocks = flattenBlockTree(state.blockTree);
+  const lastPath = String(state.blockTree.length - 1);
+  state.editingBlockPath = lastPath;
   state.editingBlockInitialRaw = placeholder;
   renderLiveDocument(false);
 
   const ta = state.activeInlineTextarea;
   if (ta) {
     ta.focus();
-    if (!initialText) {
-      ta.select();
-    } else {
-      ta.setSelectionRange(ta.value.length, ta.value.length);
-    }
+    if (!initialText) ta.select();
+    else ta.setSelectionRange(ta.value.length, ta.value.length);
     ta.scrollIntoView({ block: 'nearest' });
   }
   scheduleSave('edited');
 }
 
-function wireInlineTextarea(ta, blockIdx) {
+function wireInlineTextarea(ta, blockPath) {
   ta.addEventListener('input', () => {
     autoSizeTextarea(ta);
     const note = getActiveNote();
-    const block = state.blocks[blockIdx];
+    const block = getNodeByPath(state.blockTree, blockPath);
     if (!note || !block) return;
 
     const newVal = ta.value;
     note.content = replaceBlockInContent(note.content, block, newVal, { removeIfEmpty: false });
-    // Keep block line range synced while user adds/removes lines inside this block
     const lineCount = newVal.replace(/\r\n/g, '\n').split('\n').length;
     const oldEnd = block.endLine;
     block.raw = newVal;
     block.endLine = block.startLine + Math.max(1, lineCount) - 1;
     const delta = block.endLine - oldEnd;
     if (delta !== 0) {
-      for (let k = blockIdx + 1; k < state.blocks.length; k++) {
-        state.blocks[k].startLine += delta;
-        state.blocks[k].endLine += delta;
+      for (const other of state.flatBlocks) {
+        if (other !== block && other.startLine > oldEnd) {
+          other.startLine += delta;
+          other.endLine += delta;
+        }
       }
     }
 
@@ -1123,6 +1299,13 @@ function wireInlineTextarea(ta, blockIdx) {
   });
 
   ta.addEventListener('keydown', (e) => {
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && e.shiftKey && e.code === 'Backspace') {
+      e.preventDefault();
+      handleDeleteBlock(blockPath);
+      return;
+    }
+
     if (e.key === 'Tab') {
       e.preventDefault();
       const s = ta.selectionStart;
@@ -1131,16 +1314,17 @@ function wireInlineTextarea(ta, blockIdx) {
       return;
     }
 
-    if (e.key === 'Escape' || (e.key === 'Enter' && (e.ctrlKey || e.metaKey))) {
+    if (e.key === 'Escape' || (e.key === 'Enter' && mod)) {
       e.preventDefault();
       commitActiveBlockIfNeeded(true);
       flushPendingSave('edited');
       return;
     }
 
-    if (e.key === 'ArrowUp' && ta.selectionStart === 0 && ta.selectionEnd === 0 && blockIdx > 0) {
+    const flatIdx = state.flatBlocks.findIndex((b) => b.path === blockPath);
+    if (e.key === 'ArrowUp' && ta.selectionStart === 0 && ta.selectionEnd === 0 && flatIdx > 0) {
       e.preventDefault();
-      startEditingBlock(blockIdx - 1, true);
+      startEditingBlock(state.flatBlocks[flatIdx - 1].path, true);
       return;
     }
 
@@ -1148,13 +1332,213 @@ function wireInlineTextarea(ta, blockIdx) {
       e.key === 'ArrowDown' &&
       ta.selectionStart === ta.value.length &&
       ta.selectionEnd === ta.value.length &&
-      blockIdx < state.blocks.length - 1
+      flatIdx !== -1 &&
+      flatIdx < state.flatBlocks.length - 1
     ) {
       e.preventDefault();
-      startEditingBlock(blockIdx + 1, false);
+      startEditingBlock(state.flatBlocks[flatIdx + 1].path, false);
     }
   });
 }
+
+// ============================================================================
+// Windows Desktop-Style Press-and-Drag Block Engine (Before / Inside / After)
+// ============================================================================
+const drag = {
+  active: false,
+  pending: null,
+  ghostEl: null,
+  targetPath: null,
+  position: null,
+  autoScrollRaf: null,
+  lastClientY: 0
+};
+
+function clearDropVisuals() {
+  el.liveBlocksContainer
+    .querySelectorAll('.drop-before, .drop-after, .drop-inside, .is-drag-source')
+    .forEach((n) => n.classList.remove('drop-before', 'drop-after', 'drop-inside', 'is-drag-source'));
+}
+
+function stopDrag(commit = false) {
+  const srcPath = drag.pending?.sourcePath;
+  const tgtPath = drag.targetPath;
+  const pos = drag.position;
+  const wasActive = drag.active;
+
+  if (drag.autoScrollRaf) {
+    cancelAnimationFrame(drag.autoScrollRaf);
+    drag.autoScrollRaf = null;
+  }
+  if (drag.ghostEl) {
+    drag.ghostEl.remove();
+    drag.ghostEl = null;
+  }
+  clearDropVisuals();
+  document.body.classList.remove('is-dragging-blocks');
+
+  drag.active = false;
+  drag.pending = null;
+  drag.targetPath = null;
+  drag.position = null;
+
+  if (wasActive) {
+    state.suppressClickUntil = Date.now() + 140;
+    if (commit && srcPath && tgtPath && pos) {
+      handleDropBlock(srcPath, tgtPath, pos);
+    }
+  }
+}
+
+function tickDragAutoScroll() {
+  if (!drag.active) return;
+  const rect = el.liveDocPane.getBoundingClientRect();
+  const edge = 72;
+  if (drag.lastClientY < rect.top + edge) {
+    el.liveDocPane.scrollTop -= 11;
+  } else if (drag.lastClientY > rect.bottom - edge) {
+    el.liveDocPane.scrollTop += 11;
+  }
+  drag.autoScrollRaf = requestAnimationFrame(tickDragAutoScroll);
+}
+
+function updateDragTarget(clientX, clientY) {
+  const srcPath = drag.pending?.sourcePath;
+  if (!srcPath) return;
+
+  if (drag.ghostEl) {
+    drag.ghostEl.style.transform = `translate3d(${Math.round(clientX + 14)}px, ${Math.round(clientY + 14)}px, 0)`;
+  }
+
+  // Clear previous drop target styles (keep source dimmed)
+  el.liveBlocksContainer
+    .querySelectorAll('.drop-before, .drop-after, .drop-inside')
+    .forEach((n) => n.classList.remove('drop-before', 'drop-after', 'drop-inside'));
+
+  const hits = document.elementsFromPoint(clientX, clientY);
+  let targetEl = null;
+  for (const h of hits) {
+    const blkEl = h.closest?.('.live-block');
+    if (!blkEl) continue;
+    const p = blkEl.dataset.blockPath;
+    if (!p || p === srcPath || p.startsWith(`${srcPath}.`)) continue;
+    targetEl = blkEl;
+    break;
+  }
+
+  const hintEl = drag.ghostEl?.querySelector('.drag-ghost-hint');
+  if (!targetEl) {
+    drag.targetPath = null;
+    drag.position = null;
+    if (hintEl) {
+      hintEl.className = 'drag-ghost-hint';
+      hintEl.textContent = 'Наведите на блок, чтобы переместить или вложить';
+    }
+    return;
+  }
+
+  const tgtPath = targetEl.dataset.blockPath;
+  const tgtNode = getNodeByPath(state.blockTree, tgtPath);
+  const rect = targetEl.getBoundingClientRect();
+  const relY = Math.max(0, Math.min(1, (clientY - rect.top) / Math.max(1, rect.height)));
+
+  let position;
+  if (tgtNode?.type === 'frontmatter') {
+    position = 'after';
+  } else if (relY < 0.25) {
+    position = 'before';
+  } else if (relY > 0.75) {
+    position = 'after';
+  } else {
+    position = 'inside';
+  }
+
+  drag.targetPath = tgtPath;
+  drag.position = position;
+  targetEl.classList.add(`drop-${position}`);
+
+  if (hintEl) {
+    const label = getBlockPreviewLabel(tgtNode);
+    if (position === 'inside') {
+      hintEl.className = 'drag-ghost-hint inside';
+      hintEl.textContent = `↳ Вложить внутрь «${label}»`;
+    } else if (position === 'before') {
+      hintEl.className = 'drag-ghost-hint';
+      hintEl.textContent = `↑ Поместить выше «${label}»`;
+    } else {
+      hintEl.className = 'drag-ghost-hint';
+      hintEl.textContent = `↓ Поместить ниже «${label}»`;
+    }
+  }
+}
+
+el.liveBlocksContainer.addEventListener('pointerdown', (e) => {
+  if (e.button !== 0 || state.viewMode !== 'live') return;
+  const handle = e.target.closest('[data-drag-handle]');
+  if (!handle) {
+    // Allow hold-and-drag on block body, but never hijack links, buttons, inputs, or active editor
+    if (
+      e.target.closest('a, button, input, textarea, [data-toggle-fold], .live-block.editing, .is-frontmatter')
+    ) {
+      return;
+    }
+  }
+
+  const blockEl = handle
+    ? handle.closest('.live-block')
+    : e.target.closest('.live-block');
+  if (!blockEl) return;
+
+  const sourcePath = blockEl.dataset.blockPath;
+  const sourceNode = getNodeByPath(state.blockTree, sourcePath);
+  if (!sourceNode || sourceNode.type === 'frontmatter') return;
+
+  drag.pending = {
+    sourcePath,
+    sourceEl: blockEl,
+    sourceLabel: getBlockPreviewLabel(sourceNode),
+    isHandle: Boolean(handle),
+    startX: e.clientX,
+    startY: e.clientY
+  };
+  drag.lastClientY = e.clientY;
+});
+
+window.addEventListener('pointermove', (e) => {
+  if (!drag.pending) return;
+  drag.lastClientY = e.clientY;
+
+  if (!drag.active) {
+    const dx = e.clientX - drag.pending.startX;
+    const dy = e.clientY - drag.pending.startY;
+    const threshold = drag.pending.isHandle ? 4 : 9;
+    if (Math.hypot(dx, dy) < threshold) return;
+
+    drag.active = true;
+    document.body.classList.add('is-dragging-blocks');
+    drag.pending.sourceEl?.classList.add('is-drag-source');
+
+    const ghost = document.createElement('div');
+    ghost.className = 'drag-ghost';
+    ghost.innerHTML = `
+      <div class="drag-ghost-title">⋮⋮ ${escapeHtml(drag.pending.sourceLabel)}</div>
+      <div class="drag-ghost-hint">Перетащите выше, ниже или в центр блока</div>
+    `;
+    document.body.appendChild(ghost);
+    drag.ghostEl = ghost;
+    drag.autoScrollRaf = requestAnimationFrame(tickDragAutoScroll);
+  }
+
+  updateDragTarget(e.clientX, e.clientY);
+});
+
+window.addEventListener('pointerup', () => {
+  if (drag.pending) stopDrag(true);
+});
+
+window.addEventListener('pointercancel', () => {
+  if (drag.pending) stopDrag(false);
+});
 
 // ============================================================================
 // Rendering All Views
@@ -1175,36 +1559,46 @@ function renderAll(fromRemote = false) {
 // ============================================================================
 // Activity Diff Inspector — Click any feed item to jump directly to the change
 // ============================================================================
-function findBlockIndexForLine(oneBasedLine) {
+function findBlockPathForLine(oneBasedLine) {
   const target = Math.max(1, Number(oneBasedLine || 1));
-  if (!state.blocks.length) {
+  if (!state.flatBlocks.length) {
     const note = getActiveNote();
-    if (note) state.blocks = parseBlocks(note.content);
-  }
-  if (!state.blocks.length) return -1;
-
-  for (let i = 0; i < state.blocks.length; i++) {
-    const b = state.blocks[i];
-    if (target >= b.startLine + 1 && target <= b.endLine + 1) return i;
-  }
-  // Nearest block above/below
-  let closest = 0;
-  let bestDist = Infinity;
-  for (let i = 0; i < state.blocks.length; i++) {
-    const d = Math.abs(state.blocks[i].startLine + 1 - target);
-    if (d < bestDist) {
-      bestDist = d;
-      closest = i;
+    if (note) {
+      state.blockTree = parseBlockTree(note.content);
+      state.flatBlocks = flattenBlockTree(state.blockTree);
     }
   }
-  return closest;
+  if (!state.flatBlocks.length) return null;
+
+  // Prefer the deepest (most specific) block containing that exact line!
+  let match = null;
+  for (const b of state.flatBlocks) {
+    if (target >= b.startLine + 1 && target <= b.endLine + 1) {
+      if (!match || b.depth >= match.depth) match = b;
+    }
+  }
+  if (match) return match.path;
+
+  let closest = state.flatBlocks[0];
+  let bestDist = Infinity;
+  for (const b of state.flatBlocks) {
+    const d = Math.abs(b.startLine + 1 - target);
+    if (d < bestDist) {
+      bestDist = d;
+      closest = b;
+    }
+  }
+  return closest.path;
 }
 
-function flashAndScrollBlock(blockIdx) {
-  state.highlightedBlockIndex = blockIdx;
+function flashAndScrollBlock(blockPath) {
+  state.highlightedBlockPath = blockPath;
   renderLiveDocument(false);
   requestAnimationFrame(() => {
-    const blockEl = el.liveBlocksContainer.querySelector(`.live-block[data-block-index="${blockIdx}"]`);
+    const escapedPath = String(blockPath).replace(/"/g, '\\"');
+    const blockEl = el.liveBlocksContainer.querySelector(
+      `.live-block[data-block-path="${escapedPath}"]`
+    );
     if (blockEl) {
       blockEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
@@ -1294,9 +1688,9 @@ function inspectActivityItem(activityId) {
       scrollSourceEditorToLine(targetLine);
     } else {
       if (state.viewMode === 'read') setViewMode('live');
-      const blockIdx = findBlockIndexForLine(targetLine);
-      if (blockIdx !== -1) {
-        flashAndScrollBlock(blockIdx);
+      const blockPath = findBlockPathForLine(targetLine);
+      if (blockPath) {
+        flashAndScrollBlock(blockPath);
       }
     }
   } else if (item.action === 'deleted') {
@@ -1917,7 +2311,7 @@ el.shortcutsModal.addEventListener('click', (e) => {
 el.changeInspector.addEventListener('click', (e) => {
   if (e.target.closest('[data-close-inspector]')) {
     state.inspectedActivity = null;
-    state.highlightedBlockIndex = null;
+    state.highlightedBlockPath = null;
     renderChangeInspector();
     renderLiveDocument(false);
     renderPresenceAndActivity();
@@ -1929,8 +2323,8 @@ el.changeInspector.addEventListener('click', (e) => {
       scrollSourceEditorToLine(line);
     } else {
       if (state.viewMode !== 'live') setViewMode('live');
-      const idx = findBlockIndexForLine(line);
-      if (idx !== -1) startEditingBlock(idx, true);
+      const p = findBlockPathForLine(line);
+      if (p) startEditingBlock(p, true);
     }
   }
 });
@@ -1939,6 +2333,12 @@ el.quickSwitcherBtn.addEventListener('click', openQuickSwitcher);
 
 // Live Preview Document interactions
 el.liveBlocksContainer.addEventListener('click', (e) => {
+  if (Date.now() < state.suppressClickUntil) {
+    e.preventDefault();
+    e.stopPropagation();
+    return;
+  }
+
   const finishBtn = e.target.closest('[data-finish-block]');
   if (finishBtn) {
     e.stopPropagation();
@@ -1947,14 +2347,47 @@ el.liveBlocksContainer.addEventListener('click', (e) => {
     return;
   }
 
-  const editBtn = e.target.closest('[data-edit-block]');
-  if (editBtn) {
+  const delBtn = e.target.closest('[data-delete-block]');
+  if (delBtn) {
     e.stopPropagation();
-    startEditingBlock(Number(editBtn.dataset.editBlock), true);
+    handleDeleteBlock(delBtn.dataset.deleteBlock);
     return;
   }
 
-  // Let wikilinks, tags, external links, checkboxes, and foldable summaries work directly
+  const nestBtn = e.target.closest('[data-nest-block]');
+  if (nestBtn) {
+    e.stopPropagation();
+    handleAddChildInside(nestBtn.dataset.nestBlock);
+    return;
+  }
+
+  const unnestBtn = e.target.closest('[data-unnest-block]');
+  if (unnestBtn) {
+    e.stopPropagation();
+    handleUnnestBlock(unnestBtn.dataset.unnestBlock);
+    return;
+  }
+
+  const foldBtn = e.target.closest('[data-toggle-fold]');
+  if (foldBtn) {
+    e.stopPropagation();
+    handleToggleFold(foldBtn.dataset.toggleFold);
+    return;
+  }
+
+  const editBtn = e.target.closest('[data-edit-block]');
+  if (editBtn) {
+    e.stopPropagation();
+    startEditingBlock(editBtn.dataset.editBlock, true);
+    return;
+  }
+
+  if (e.target.closest('[data-drag-handle]')) {
+    e.stopPropagation();
+    return;
+  }
+
+  // Let wikilinks, tags, external links, checkboxes, and active editors work directly
   const wl = e.target.closest('[data-wikilink]');
   if (wl) {
     e.preventDefault();
@@ -1973,7 +2406,6 @@ el.liveBlocksContainer.addEventListener('click', (e) => {
   if (
     e.target.closest('a.ext-link') ||
     e.target.closest('input.md-checkbox') ||
-    e.target.closest('summary') ||
     e.target.closest('textarea')
   ) {
     return;
@@ -1981,19 +2413,18 @@ el.liveBlocksContainer.addEventListener('click', (e) => {
 
   const blockEl = e.target.closest('.live-block');
   if (blockEl) {
-    const idx = Number(blockEl.dataset.blockIndex);
-    if (state.editingBlockIndex !== idx) {
-      startEditingBlock(idx, true);
+    const p = blockEl.dataset.blockPath;
+    if (state.editingBlockPath !== p) {
+      startEditingBlock(p, true);
     }
   }
 });
 
 // Clicking empty canvas outside active block commits it cleanly back to rendered Obsidian Markdown
 el.liveDocPane.addEventListener('mousedown', (e) => {
-  if (state.editingBlockIndex === null) return;
+  if (state.editingBlockPath === null) return;
   if (e.target.closest('.live-block.editing')) return;
   if (e.target.closest('#appendBlockArea')) return;
-  // Delay commit slightly if clicking another block so click handler can open the new block
   if (!e.target.closest('.live-block')) {
     commitActiveBlockIfNeeded(true);
     flushPendingSave('edited');
@@ -2268,7 +2699,7 @@ el.importFileInput.addEventListener('change', (e) => {
       state.lastMutationSeq = ++state.opSeq;
       persistLocalCache();
       state.activeNoteId = state.notes[0]?.id || null;
-      state.editingBlockIndex = null;
+      state.editingBlockPath = null;
       renderAll(false);
       showToast(`Импортировано заметок: ${state.notes.length}`);
       broadcastChannel?.postMessage({ type: 'PING_SYNC' });
@@ -2294,7 +2725,7 @@ el.resetVaultBtn.addEventListener('click', () => {
         state.lastMutationSeq = ++state.opSeq;
         persistLocalCache();
         state.activeNoteId = state.notes[0]?.id || null;
-        state.editingBlockIndex = null;
+        state.editingBlockPath = null;
         renderAll(false);
         showToast('База Spirebound восстановлена');
         broadcastChannel?.postMessage({ type: 'PING_SYNC' });
@@ -2449,8 +2880,12 @@ window.addEventListener('keydown', (e) => {
     }
   }
 
-  // Escape closes modals or clears diff inspector
+  // Escape cancels drag, closes modals, or clears diff inspector
   if (e.key === 'Escape') {
+    if (drag.pending || drag.active) {
+      stopDrag(false);
+      return;
+    }
     el.quickSwitcherModal.classList.add('hidden');
     el.newNoteModal.classList.add('hidden');
     el.storageInfoModal.classList.add('hidden');
@@ -2458,7 +2893,7 @@ window.addEventListener('keydown', (e) => {
     closeConfirm();
     if (state.inspectedActivity && !isInNoteEditor) {
       state.inspectedActivity = null;
-      state.highlightedBlockIndex = null;
+      state.highlightedBlockPath = null;
       renderChangeInspector();
       renderLiveDocument(false);
       renderPresenceAndActivity();

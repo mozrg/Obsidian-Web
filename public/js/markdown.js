@@ -101,7 +101,8 @@ export function extractHeadings(content) {
       return;
     }
     if (inCode) return;
-    const m = line.match(/^(#{1,3})\s+(.+)$/);
+    const stripped = line.replace(/^(>\s*)+/, '');
+    const m = stripped.match(/^(#{1,3})\s+(.+)$/);
     if (m) {
       headings.push({
         level: m[1].length,
@@ -113,7 +114,7 @@ export function extractHeadings(content) {
   return headings;
 }
 
-function renderInline(text, noteTitleSet) {
+export function renderInline(text, noteTitleSet) {
   let html = escapeHtml(text);
 
   const codeTokens = [];
@@ -202,18 +203,16 @@ function isListLine(line) {
   return /^\s*([-*]|\d+\.)\s+/.test(line);
 }
 
-/**
- * Splits a Markdown document into lossless line-indexed blocks for single-pane Live Preview.
- * Every block knows its exact [startLine, endLine] (0-indexed inclusive) in the full document.
- */
-export function parseBlocks(content) {
+// ============================================================================
+// Lossless Block Parser & Recursive Block-in-Block Tree
+// ============================================================================
+export function parseBlocks(content, allowFrontmatter = true) {
   const normalized = (content || '').replace(/\r\n/g, '\n');
   const lines = normalized.split('\n');
   const blocks = [];
   let i = 0;
 
-  // Frontmatter at very start
-  if (lines[0] === '---') {
+  if (allowFrontmatter && lines[0] === '---') {
     let closeIdx = -1;
     for (let k = 1; k < lines.length; k++) {
       if (lines[k] === '---') {
@@ -242,7 +241,6 @@ export function parseBlocks(content) {
       continue;
     }
 
-    // Fenced code or Mermaid
     const fenceMatch = trimmed.match(/^(`{3,})(.*)$/);
     if (fenceMatch) {
       const start = i;
@@ -264,7 +262,6 @@ export function parseBlocks(content) {
       continue;
     }
 
-    // Horizontal rule
     if (/^---+$/.test(trimmed)) {
       blocks.push({
         index: blocks.length,
@@ -277,7 +274,6 @@ export function parseBlocks(content) {
       continue;
     }
 
-    // Heading
     const headingMatch = line.match(/^(#{1,3})\s+(.+)$/);
     if (headingMatch) {
       blocks.push({
@@ -291,7 +287,6 @@ export function parseBlocks(content) {
       continue;
     }
 
-    // Markdown Table
     if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
       const start = i;
       i += 2;
@@ -309,7 +304,6 @@ export function parseBlocks(content) {
       continue;
     }
 
-    // Callout / Blockquote
     if (trimmed.startsWith('>')) {
       const start = i;
       while (i < lines.length && lines[i].trim().startsWith('>')) {
@@ -326,7 +320,6 @@ export function parseBlocks(content) {
       continue;
     }
 
-    // List / Checklist block
     if (isListLine(line)) {
       const start = i;
       i++;
@@ -348,7 +341,6 @@ export function parseBlocks(content) {
       continue;
     }
 
-    // Normal paragraph
     const start = i;
     i++;
     while (i < lines.length) {
@@ -380,29 +372,375 @@ export function parseBlocks(content) {
   return blocks;
 }
 
+const CALLOUT_HEAD_RE = /^>\s*\[!([a-zA-Z0-9_-]+)\]([+-])?\s*(.*)$/;
+
+function stripOneQuotePrefix(line) {
+  return line.replace(/^\s*>\s?/, '');
+}
+
+function addQuotePrefix(text) {
+  return String(text || '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((line) => (line === '' ? '>' : `> ${line}`))
+    .join('\n');
+}
+
+/**
+ * Parses a Markdown document into a recursive block tree where Obsidian Callout
+ * blocks (`> [!type] Title`) act as interactive containers holding nested child blocks.
+ */
+export function parseBlockTree(content, baseLineOffset = 0, parentPath = '', depth = 0) {
+  const flatBlocks = parseBlocks(content, depth === 0);
+  return flatBlocks.map((block, idx) => {
+    const nodePath = parentPath ? `${parentPath}.${idx}` : String(idx);
+    const absStartLine = baseLineOffset + block.startLine;
+    const absEndLine = baseLineOffset + block.endLine;
+
+    if (block.type === 'quote' && depth < 5) {
+      const rawLines = block.raw.split('\n');
+      const headMatch = rawLines[0].trim().match(CALLOUT_HEAD_RE);
+      if (headMatch) {
+        const calloutType = headMatch[1].toLowerCase();
+        const fold = headMatch[2] || '+';
+        const title = headMatch[3] || '';
+        const innerLines = rawLines.slice(1).map(stripOneQuotePrefix);
+        const innerRaw = innerLines.join('\n');
+        const children = innerRaw.trim()
+          ? parseBlockTree(innerRaw, absStartLine + 1, nodePath, depth + 1)
+          : [];
+
+        return {
+          ...block,
+          path: nodePath,
+          depth,
+          startLine: absStartLine,
+          endLine: absEndLine,
+          localStartLine: block.startLine,
+          localEndLine: block.endLine,
+          isContainer: true,
+          calloutType,
+          fold,
+          title,
+          innerRaw,
+          children
+        };
+      }
+    }
+
+    return {
+      ...block,
+      path: nodePath,
+      depth,
+      startLine: absStartLine,
+      endLine: absEndLine,
+      localStartLine: block.startLine,
+      localEndLine: block.endLine,
+      isContainer: false,
+      children: []
+    };
+  });
+}
+
+export function flattenBlockTree(tree) {
+  const out = [];
+  for (const node of tree) {
+    out.push(node);
+    if (node.isContainer && node.children?.length) {
+      out.push(...flattenBlockTree(node.children));
+    }
+  }
+  return out;
+}
+
+export function getNodeByPath(tree, targetPath) {
+  if (!targetPath) return null;
+  const parts = String(targetPath).split('.').map(Number);
+  let list = tree;
+  let current = null;
+  for (const idx of parts) {
+    if (!Array.isArray(list) || !list[idx]) return null;
+    current = list[idx];
+    list = current.children;
+  }
+  return current;
+}
+
+function serializeContainerNode(node) {
+  const foldSign = node.fold === '-' ? '-' : '+';
+  const header = `> [!${node.calloutType || 'note'}]${foldSign}${node.title ? ` ${node.title}` : ''}`;
+  const childRaws = (node.children || []).map(serializeNodeRaw).filter((r) => r.trim() !== '');
+  if (childRaws.length === 0) return header;
+  return `${header}\n${addQuotePrefix(childRaws.join('\n\n'))}`;
+}
+
+function serializeNodeRaw(node) {
+  if (node.isContainer) {
+    return serializeContainerNode(node);
+  }
+  return node.raw;
+}
+
+function serializeTreeList(nodes) {
+  return nodes
+    .map(serializeNodeRaw)
+    .filter((s) => s.trim() !== '')
+    .join('\n\n');
+}
+
+function cloneTree(nodes) {
+  return nodes.map((n) => ({
+    ...n,
+    children: n.children ? cloneTree(n.children) : []
+  }));
+}
+
+function getParentListAndIndex(tree, targetPath) {
+  const parts = String(targetPath).split('.').map(Number);
+  if (parts.length === 1) {
+    return { parent: null, list: tree, index: parts[0] };
+  }
+  const parentPath = parts.slice(0, -1).join('.');
+  const parent = getNodeByPath(tree, parentPath);
+  if (!parent || !parent.isContainer) return null;
+  return { parent, list: parent.children, index: parts[parts.length - 1] };
+}
+
+function promoteNodeToContainer(node) {
+  if (node.isContainer) return node;
+
+  const lines = node.raw.split('\n');
+  let title = '';
+  let leftoverChildren = [];
+
+  if (node.type === 'h1' || node.type === 'h2' || node.type === 'h3') {
+    title = lines[0].replace(/^#{1,3}\s+/, '').trim();
+  } else if (node.type === 'paragraph' && lines.length === 1 && lines[0].length <= 120) {
+    title = lines[0].trim();
+  } else if (node.type === 'quote') {
+    const cleanFirst = stripOneQuotePrefix(lines[0]).trim();
+    title = cleanFirst.slice(0, 80) || 'Вложенный блок';
+    const rest = lines.slice(1).map(stripOneQuotePrefix).join('\n').trim();
+    if (rest) leftoverChildren = parseBlockTree(rest, 0, '', (node.depth || 0) + 1);
+  } else {
+    // Keep original table/list/code/multi-line paragraph intact as first child inside the new container!
+    const preview = lines[0]
+      .replace(/^[-*]\s+(\[[ xX]\]\s+)?/, '')
+      .replace(/^\|/, '')
+      .trim()
+      .slice(0, 64);
+    title = preview || 'Группа блоков';
+    leftoverChildren = [
+      {
+        ...node,
+        isContainer: false,
+        children: []
+      }
+    ];
+  }
+
+  return {
+    ...node,
+    type: 'quote',
+    isContainer: true,
+    calloutType: 'note',
+    fold: '+',
+    title: title || 'Группа блоков',
+    children: leftoverChildren
+  };
+}
+
 /**
  * Replaces the lines of a single block in the full document losslessly.
- * Set removeIfEmpty=true only when committing/closing the block editor so clearing
- * text mid-keystroke never shifts or overwrites adjacent blocks.
+ * Works for top-level blocks AND nested blocks at any depth!
  */
 export function replaceBlockInContent(content, block, newRaw, { removeIfEmpty = false } = {}) {
   const normalized = (content || '').replace(/\r\n/g, '\n');
   const lines = normalized.split('\n');
-  const replacement = newRaw.replace(/\r\n/g, '\n').split('\n');
   const deleteCount = block.endLine - block.startLine + 1;
+  const depth = block.depth || 0;
+  const prefix = depth > 0 ? '> '.repeat(depth) : '';
+  const emptyPrefix = depth > 0 ? '>'.repeat(depth).split('').join(' ').replace(/\s+$/, '') : '';
+
+  const rawLines = newRaw.replace(/\r\n/g, '\n').split('\n');
 
   if (removeIfEmpty && newRaw.trim() === '') {
     lines.splice(block.startLine, deleteCount);
-    if (lines[block.startLine] === '' && lines[block.startLine - 1] === '') {
+    const curBlank = depth > 0 ? emptyPrefix : '';
+    if (
+      lines[block.startLine] !== undefined &&
+      lines[block.startLine].trim() === curBlank &&
+      lines[block.startLine - 1] !== undefined &&
+      lines[block.startLine - 1].trim() === curBlank
+    ) {
       lines.splice(block.startLine, 1);
     }
     return lines.join('\n');
   }
 
-  lines.splice(block.startLine, deleteCount, ...replacement);
+  const formattedReplacement = rawLines.map((l) => {
+    if (depth === 0) return l;
+    return l === '' ? emptyPrefix : `${prefix}${l}`;
+  });
+
+  lines.splice(block.startLine, deleteCount, ...formattedReplacement);
   return lines.join('\n');
 }
 
+/**
+ * Moves a block (top-level or nested) before, after, or INSIDE any other block.
+ */
+export function moveBlockByPath(content, sourcePath, targetPath, position = 'after') {
+  if (!sourcePath || !targetPath || sourcePath === targetPath) return null;
+  // Never drop a container inside one of its own descendants
+  if (targetPath.startsWith(`${sourcePath}.`)) return null;
+
+  const tree = cloneTree(parseBlockTree(content));
+  const srcInfo = getParentListAndIndex(tree, sourcePath);
+  const tgtInfo = getParentListAndIndex(tree, targetPath);
+  if (!srcInfo || !tgtInfo) return null;
+
+  const srcNode = srcInfo.list[srcInfo.index];
+  const tgtNode = tgtInfo.list[tgtInfo.index];
+  if (!srcNode || !tgtNode) return null;
+
+  // Keep YAML frontmatter pinned at top
+  if (srcNode.type === 'frontmatter') return null;
+  if (tgtNode.type === 'frontmatter' && (position === 'before' || position === 'inside')) {
+    return null;
+  }
+
+  // Mark target with temporary symbol before splicing source so indices never desync!
+  const marker = Symbol('dropTarget');
+  tgtNode[marker] = true;
+
+  // Remove source node from old parent list
+  srcInfo.list.splice(srcInfo.index, 1);
+
+  // Locate target again in mutated tree
+  function findMarked(list, parent = null) {
+    for (let i = 0; i < list.length; i++) {
+      if (list[i][marker]) {
+        delete list[i][marker];
+        return { parent, list, index: i, node: list[i] };
+      }
+      if (list[i].isContainer && list[i].children?.length) {
+        const found = findMarked(list[i].children, list[i]);
+        if (found) return found;
+      }
+    }
+    return null;
+  }
+
+  const located = findMarked(tree);
+  if (!located) return null;
+
+  if (position === 'inside') {
+    const container = promoteNodeToContainer(located.node);
+    container.fold = '+';
+    container.children.push(srcNode);
+    located.list[located.index] = container;
+  } else if (position === 'before') {
+    located.list.splice(located.index, 0, srcNode);
+  } else {
+    located.list.splice(located.index + 1, 0, srcNode);
+  }
+
+  return serializeTreeList(tree);
+}
+
+/**
+ * Adds a brand new child block inside any target block (promoting it to a container if needed).
+ */
+export function addChildBlockInside(content, targetPath, initialRaw = 'Новый вложенный блок') {
+  const tree = cloneTree(parseBlockTree(content));
+  const loc = getParentListAndIndex(tree, targetPath);
+  if (!loc || !loc.list[loc.index]) return null;
+  if (loc.list[loc.index].type === 'frontmatter') return null;
+
+  const container = promoteNodeToContainer(loc.list[loc.index]);
+  container.fold = '+';
+  const childIdx = container.children.length;
+  container.children.push({
+    type: 'paragraph',
+    isContainer: false,
+    raw: initialRaw,
+    children: []
+  });
+  loc.list[loc.index] = container;
+
+  return {
+    content: serializeTreeList(tree),
+    newChildPath: `${targetPath}.${childIdx}`
+  };
+}
+
+/**
+ * Lifts a nested child block out right after its parent container.
+ */
+export function extractBlockFromParent(content, childPath) {
+  const parts = String(childPath).split('.');
+  if (parts.length < 2) return null;
+  const parentPath = parts.slice(0, -1).join('.');
+  return moveBlockByPath(content, childPath, parentPath, 'after');
+}
+
+/**
+ * Deletes any block (top-level or nested) by its tree path cleanly.
+ */
+export function deleteBlockByPath(content, targetPath) {
+  if (!targetPath) return null;
+  const tree = cloneTree(parseBlockTree(content));
+  const loc = getParentListAndIndex(tree, targetPath);
+  if (!loc || !loc.list[loc.index]) return null;
+  if (loc.list[loc.index].type === 'frontmatter') return null;
+
+  loc.list.splice(loc.index, 1);
+  return serializeTreeList(tree);
+}
+
+/**
+ * Toggles fold state (`+` <-> `-`) on a container block.
+ */
+export function toggleContainerFold(content, containerPath) {
+  const tree = cloneTree(parseBlockTree(content));
+  const node = getNodeByPath(tree, containerPath);
+  if (!node || !node.isContainer) return null;
+  node.fold = node.fold === '-' ? '+' : '-';
+  return serializeTreeList(tree);
+}
+
+/**
+ * Renames a container block header title while preserving all nested children.
+ */
+export function renameContainerTitle(content, containerPath, newTitle) {
+  const tree = cloneTree(parseBlockTree(content));
+  const node = getNodeByPath(tree, containerPath);
+  if (!node || !node.isContainer) return null;
+  node.title = String(newTitle || '').trim() || 'Группа блоков';
+  return serializeTreeList(tree);
+}
+
+/**
+ * Short plain-text label for drag ghost previews.
+ */
+export function getBlockPreviewLabel(block) {
+  if (!block) return 'Блок';
+  if (block.isContainer) return block.title || 'Контейнер';
+  const first = (block.raw || '')
+    .split('\n')
+    .map((l) => l.trim())
+    .find(Boolean) || 'Блок';
+  return first
+    .replace(/^#{1,3}\s+/, '')
+    .replace(/^[-*]\s+(\[[ xX]\]\s+)?/, '')
+    .replace(/^>\s*/, '')
+    .slice(0, 56);
+}
+
+// ============================================================================
+// Block HTML Rendering
+// ============================================================================
 export function renderBlockHtml(block, noteTitleSet) {
   if (block.type === 'frontmatter') {
     const { frontmatter } = splitFrontmatter(block.raw + '\n');
@@ -446,26 +784,12 @@ export function renderBlockHtml(block, noteTitleSet) {
   }
 
   if (block.type === 'quote') {
-    const quoteLines = lines.map((l) => l.trim().replace(/^>\s?/, ''));
-    const calloutMatch = quoteLines[0].match(/^\[!([a-zA-Z0-9_-]+)\]([+-])?\s*(.*)$/);
-    if (calloutMatch) {
-      const type = calloutMatch[1].toLowerCase();
-      const fold = calloutMatch[2] || '';
-      const title = calloutMatch[3] || type.toUpperCase();
-      const innerHtml = quoteLines
-        .slice(1)
-        .map((l) =>
-          l.trim().startsWith('- ')
-            ? `<p>• ${renderInline(l.trim().slice(2), noteTitleSet)}</p>`
-            : `<p>${renderInline(l, noteTitleSet)}</p>`
-        )
-        .join('');
-      if (fold) {
-        const openAttr = fold === '+' ? ' open' : '';
-        return `<details class="callout callout-${escapeHtml(type)}"${openAttr}><summary class="callout-title">${renderInline(title, noteTitleSet)}</summary><div class="callout-body">${innerHtml}</div></details>`;
-      }
-      return `<div class="callout callout-${escapeHtml(type)}"><div class="callout-title">${renderInline(title, noteTitleSet)}</div><div class="callout-body">${innerHtml}</div></div>`;
+    if (block.isContainer) {
+      const innerHtml = (block.children || []).map((c) => renderBlockHtml(c, noteTitleSet)).join('\n');
+      const openAttr = block.fold === '-' ? '' : ' open';
+      return `<details class="callout callout-${escapeHtml(block.calloutType)}"${openAttr}><summary class="callout-title">${renderInline(block.title || block.calloutType.toUpperCase(), noteTitleSet)}</summary><div class="callout-body">${innerHtml}</div></details>`;
     }
+    const quoteLines = lines.map((l) => l.trim().replace(/^>\s?/, ''));
     return `<blockquote>${quoteLines.map((l) => `<p>${renderInline(l, noteTitleSet)}</p>`).join('')}</blockquote>`;
   }
 
@@ -538,9 +862,9 @@ export function renderBlockHtml(block, noteTitleSet) {
 
 export function renderMarkdown(content, notes = []) {
   const noteTitleSet = new Set(notes.map((n) => (n.title || '').toLowerCase()));
-  const blocks = parseBlocks(content);
-  if (blocks.length === 0) {
+  const tree = parseBlockTree(content);
+  if (tree.length === 0) {
     return '<p class="empty-muted">Пустая заметка. Нажмите, чтобы начать писать...</p>';
   }
-  return blocks.map((b) => renderBlockHtml(b, noteTitleSet)).join('\n');
+  return tree.map((b) => renderBlockHtml(b, noteTitleSet)).join('\n');
 }
