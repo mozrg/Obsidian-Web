@@ -1,7 +1,7 @@
 import { getSessionFromRequest } from './_lib/auth.js';
 import { getVaultData } from './_lib/store.js';
 
-export const maxDuration = 3000;
+export const maxDuration = 300;
 
 const GEMINI_INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1/interactions';
 const OPENCODE_GO_CHAT_URL = 'https://opencode.ai/inference/go/openai/v1/chat/completions';
