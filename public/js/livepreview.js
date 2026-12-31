@@ -232,7 +232,7 @@ function build(state, shown, focused) {
       for (const hit of rest.matchAll(re)) {
         const s = hit[0], a = at + hit.index, b = a + s.length;
         const o = open(s), c = typeof close === 'function' ? close(s) : close;
-        const attrs = cls === 'wikilink' ? { 'data-wikilink': s.slice(2, -2).split(/\\?\||#/)[0].trim() }
+        const attrs = cls === 'wikilink' ? { 'data-wikilink': s.slice(2, -2).split(/\\?\||#/)[0].trim(), 'data-term': s.slice(2, -2).split(/\\?\||#/).pop().trim() }
           : cls === 'ext-link' ? { 'data-href': s.slice(s.lastIndexOf('](') + 2, -1) } : undefined;
         if (near(a, b)) { mark(a, a + o, 'lp-syn'); mark(b - c, b, 'lp-syn'); } else { hide(a, a + o); hide(b - c, b); } mark(a + o, b - c, cls, attrs);
         if (cls === 'inline-code' || cls === 'wikilink') rest = rest.slice(0, hit.index) + ' '.repeat(s.length) + rest.slice(hit.index + s.length);

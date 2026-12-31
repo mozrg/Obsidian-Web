@@ -26,6 +26,7 @@ import { flyBack, flip } from './dnd.js';
 import { makeLive } from './morph.js';
 import { treeMenu } from './ctxmenu.js';
 import { merge3 } from './merge.js';
+import { findPlace } from './findplace.js';
 import { renameFolder, deleteFolder, renderRecent } from './workspace.js';
 
 const PREF_NAME_KEY = 'spirebound_user_name';
@@ -955,7 +956,23 @@ async function createNoteImmediate(title, folder = 'Spirebound', content) {
   }
 }
 
-function openOrCreateNoteByTitle(title) {
+function showLine(line, term) {
+  if (state.viewMode === 'live') return flashLine(line);
+  if (state.viewMode === 'source') return scrollSourceEditorToLine(line);
+  const word = term.toLowerCase().slice(0, Math.max(4, term.length - 1));
+  const root = document.querySelector('.md-preview:not(.live-blocks)');
+  const node = [...(root?.querySelectorAll('h1,h2,h3,h4,h5,h6,li,p,tr') || [])].find((n) => n.textContent.toLowerCase().includes(word));
+  node?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  node?.animate([{ background: 'rgba(139,92,246,.3)' }, { background: 'transparent' }], 1600);
+}
+
+function openOrCreateNoteByTitle(title, term) {
+  const place = term && findPlace(state.notes, title, term);
+  if (place) {
+    selectNote(place.note.id);
+    if (place.line) requestAnimationFrame(() => showLine(place.line, term));
+    return;
+  }
   const existing = state.notes.find(
     (n) => (n.title || '').toLowerCase() === title.toLowerCase()
   );
@@ -1129,7 +1146,7 @@ function renderLiveDocument() {
     mermaid: (node) => requestAnimationFrame(() => renderMermaidDiagrams(node)),
     noteTitles: () => state.notes.map((n) => n.title).filter(Boolean),
     checkpoint: () => pushUndoSnapshot(getActiveNote(), true),
-    onLink: ({ wikilink, tag }) => (wikilink ? openOrCreateNoteByTitle(wikilink) : setTagFilter(tag)),
+    onLink: ({ wikilink, term, tag }) => (wikilink ? openOrCreateNoteByTitle(wikilink, term) : setTagFilter(tag)),
     onChange: (content) => {
       const active = getActiveNote();
       if (!active) return;
@@ -2644,7 +2661,7 @@ el.liveBlocksContainer.addEventListener('click', (e) => {
   if (wl) {
     e.preventDefault();
     e.stopPropagation();
-    openOrCreateNoteByTitle(wl.dataset.wikilink);
+    openOrCreateNoteByTitle(wl.dataset.wikilink, wl.textContent.trim());
     return;
   }
 
@@ -2714,7 +2731,7 @@ el.readPreview.addEventListener('click', (e) => {
   const wl = e.target.closest('[data-wikilink]');
   if (wl) {
     e.preventDefault();
-    openOrCreateNoteByTitle(wl.dataset.wikilink);
+    openOrCreateNoteByTitle(wl.dataset.wikilink, wl.textContent.trim());
     return;
   }
   const tag = e.target.closest('[data-tag]');
@@ -5164,7 +5181,7 @@ el.aiChatMessages.addEventListener('click', async (e) => {
   const wl = e.target.closest('[data-wikilink]');
   if (wl) {
     e.preventDefault();
-    openOrCreateNoteByTitle(wl.dataset.wikilink);
+    openOrCreateNoteByTitle(wl.dataset.wikilink, wl.textContent.trim());
   }
 });
 
