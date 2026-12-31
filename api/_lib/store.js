@@ -1,3 +1,4 @@
+import { merge3 } from '../../public/js/merge.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -554,7 +555,7 @@ export async function createNoteInStore(session, { title: rawTitle, folder: rawF
 
 export async function updateNoteInStore(
   session,
-  { id, title, folder, content, actionType, logActivity = true, diffBaseContent = null, diffBaseTitle = null }
+  { id, title, folder, content, actionType, logActivity = true, diffBaseContent = null, diffBaseTitle = null, baseContent: syncBase }
 ) {
   if (!id) throw Object.assign(new Error('Не указан id заметки'), { status: 400 });
 
@@ -596,7 +597,9 @@ export async function updateNoteInStore(
     typeof folder === 'string'
       ? folder.trim().replace(/^\/+|\/+$/g, '').slice(0, 120)
       : existing.folder || '';
-  const nextContent = typeof content === 'string' ? content : existing.content;
+  // если заметку успели изменить, объединяем правки, а не затираем чужие
+  const nextContent = typeof content !== 'string' ? existing.content
+    : typeof syncBase === 'string' ? merge3(syncBase, content, existing.content) : content;
   const baseTitle = typeof diffBaseTitle === 'string' ? diffBaseTitle : existing.title;
   const baseContent = typeof diffBaseContent === 'string' ? diffBaseContent : existing.content;
   const titleChanged = nextTitle !== baseTitle;
