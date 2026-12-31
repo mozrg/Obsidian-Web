@@ -179,23 +179,26 @@
         <div id="changeInspector" class="change-inspector hidden" role="region" aria-label="Просмотр изменения"></div>
 
         <!-- Formatting Toolbar (Works in both Live inline block & Source modes) -->
-        <div id="formattingToolbar" class="toolbar" aria-label="Форматирование Markdown">
+        <div id="formattingToolbar" class="toolbar" aria-label="Форматирование" title="Совет: наберите / в начале строки для вставки блоков">
           <button type="button" id="undoBtn" class="tb-btn" title="Отменить (Ctrl+Z)" disabled>↶</button>
           <button type="button" id="redoBtn" class="tb-btn" title="Повторить (Ctrl+Y / Ctrl+Shift+Z)" disabled>↷</button>
           <span class="tb-sep"></span>
           <button type="button" data-wrap-before="**" data-wrap-after="**" class="tb-btn tb-bold" title="Жирный (Ctrl+B)">B</button>
           <button type="button" data-wrap-before="*" data-wrap-after="*" class="tb-btn tb-italic" title="Курсив (Ctrl+I)">I</button>
-          <button type="button" data-wrap-before="==" data-wrap-after="==" class="tb-btn" title="Выделение ==текст== (Ctrl+Shift+H)">==</button>
+          <button type="button" data-wrap-before="==" data-wrap-after="==" class="tb-btn" title="Выделение ==текст== (Ctrl+Shift+H)">Маркер</button>
           <span class="tb-sep"></span>
           <button type="button" data-prefix="## " class="tb-btn" title="Заголовок H2">H2</button>
           <button type="button" data-prefix="### " class="tb-btn" title="Заголовок H3">H3</button>
           <span class="tb-sep"></span>
-          <button type="button" data-wrap-before="`" data-wrap-after="`" class="tb-btn tb-mono" title="Код (Ctrl+Shift+C)">&lt;/&gt;</button>
+          <button type="button" data-wrap-before="`" data-wrap-after="`" class="tb-btn tb-mono" title="Код (Ctrl+Shift+C)">Код</button>
+          <button type="button" data-prefix="- " class="tb-btn" title="Маркированный список">• Список</button>
+          <button type="button" data-prefix="1. " class="tb-btn" title="Нумерованный список">1. Список</button>
+          <button type="button" data-prefix="&gt; " class="tb-btn" title="Цитата">Цитата</button>
           <button type="button" data-prefix="- [ ] " class="tb-btn" title="Чекбокс задачи">☑ Задача</button>
           <button type="button" data-prefix="> [!tip] " class="tb-btn" title="Obsidian Callout">Callout</button>
           <button type="button" id="insertTableBtn" class="tb-btn" title="Вставить таблицу">Таблица</button>
           <span class="tb-sep"></span>
-          <button type="button" data-wrap-before="[[" data-wrap-after="]]" class="tb-btn tb-wikilink" title="Вики-ссылка (Ctrl+L)">[[Ссылка]]</button>
+          <button type="button" data-wrap-before="[[" data-wrap-after="]]" class="tb-btn tb-wikilink" title="Вики-ссылка (Ctrl+L)">Ссылка</button>
           <button type="button" id="aiStudioBtn" class="tb-btn tb-ai tb-right" title="Google AI Studio — чат по всей базе и арты (Ctrl+J)">
             <svg class="btn-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"></path><path d="M5 3v4M3 5h4M19 17v4M17 19h4"></path></svg>
             <span>AI Studio</span>

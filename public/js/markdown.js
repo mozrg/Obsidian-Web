@@ -123,6 +123,11 @@ export function renderInline(text, noteTitleSet) {
     return `\u0000CODE${idx}\u0000`;
   });
 
+  pre = pre.replace(/!\[([^\]]*)\]\((data:image\/[^)\s]+|https?:[^)\s]+)\)/g, (_, alt, url) => {
+    codeTokens.push(`<img class="lp-img" src="${escapeHtml(url)}" alt="${escapeHtml(alt)}">`);
+    return `\u0000CODE${codeTokens.length - 1}\u0000`;
+  });
+
   // 2. Protect wikilinks BEFORE HTML escaping so "&" (e.g. "Relics & Synergies")
   // matches noteTitleSet accurately and never double-escapes to "&amp;".
   const wikilinkTokens = [];
@@ -186,6 +191,7 @@ function renderFrontmatterCard(fm) {
 }
 
 function isTableSeparator(line) {
+  if (/^\s*\|\s*:?-+:?\s*\|\s*$/.test(line)) return true; // один столбец
   return /^\s*\|?(\s*:?-+:?\s*\|)+\s*:?-+:?\s*\|?\s*$/.test(line);
 }
 

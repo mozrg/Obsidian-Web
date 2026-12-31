@@ -4041,3 +4041,151 @@ body.is-dragging-blocks * {
     display: none;
   }
 }
+
+/* ===== Live Preview ===== */
+#liveDocPane .cm-editor { font: 16px/1.75 var(--font-sans); color: var(--text-primary); }
+#liveDocPane .cm-editor.cm-focused { outline: none; }
+#liveDocPane .cm-scroller { font: inherit; overflow: visible; }
+#liveDocPane .cm-content { padding: 0 0 40vh; caret-color: var(--accent-bright); }
+#liveDocPane .cm-line { padding: 0 10px; }
+.cm-cursor { border-left: 2px solid var(--accent-bright) !important; transition: left .08s ease-out, top .08s ease-out; }
+.cm-selectionBackground { background: var(--accent-soft) !important; }
+#liveDocPane .cm-editor, .lp-block { position: relative; }
+.lp-h { font-weight: 700; line-height: 1.3; }
+.lp-h1 { font-size: 1.85em; } .lp-h2 { font-size: 1.45em; } .lp-h3 { font-size: 1.2em; }
+.lp-b { font-weight: 700; } .lp-i { font-style: italic; } .lp-s { text-decoration: line-through; }
+.lp-mark { background: var(--lantern-soft); border-radius: 3px; }
+.cm-content .wikilink, .cm-content .ext-link { color: var(--accent-bright); cursor: pointer; }
+.lp-bullet { display: inline-block; width: 6px; height: 6px; margin: 0 10px 2px 4px; border-radius: 50%; background: var(--text-muted); }
+.lp-hr { display: inline-block; width: 100%; vertical-align: middle; border-top: 1px solid var(--border-strong); }
+.lp-quote { border-left: 3px solid var(--accent); color: var(--text-secondary); }
+.lp-callout { background: var(--accent-soft); border-left: 3px solid var(--accent); }
+.lp-callout-head { font-weight: 700; border-radius: 0 var(--radius-md) 0 0; }
+.lp-code { background: var(--bg-surface); font: 13.5px/1.7 var(--font-mono); }
+.lp-fence { line-height: .8; }
+.lp-edit { position: absolute; top: 4px; right: 4px; opacity: 0; background: var(--bg-elevated); color: var(--text-secondary); border: 1px solid var(--border-strong); border-radius: var(--radius-sm); cursor: pointer; transition: opacity .15s; }
+.lp-block:hover .lp-edit, .lp-edit:focus-visible { opacity: 1; }
+#liveDocPane [data-path], .lp-handle { cursor: grab; }
+.lp-handle { position: absolute; left: -18px; color: var(--text-muted); opacity: 0; transition: top .12s, opacity .15s; }
+:hover > .lp-handle { opacity: 1; }
+
+/* ===== Анимации ===== */
+.lp-typed { animation: lp-in .25s ease-out; }
+.lp-flash { animation: lp-flash 1.6s ease-out; }
+.md-checkbox:checked { animation: lp-pop .25s ease-out; }
+button { transition: background-color .15s, color .15s, transform .12s; }
+button:active { transform: scale(.96); }
+.modal:not(.hidden) > * { animation: lp-rise .2s ease-out; }
+@keyframes lp-in { from { opacity: .15; text-shadow: 0 0 8px var(--accent-bright); } }
+@keyframes lp-flash { from { background: var(--accent-soft); } }
+@keyframes lp-pop { 50% { transform: scale(1.3); } }
+@keyframes lp-rise { from { opacity: 0; transform: translateY(8px) scale(.98); } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation: none !important; transition: none !important; } }
+#liveDocPane :has(> .cm-editor) { position: relative; }
+
+/* ===== Инструменты редактора ===== */
+.lp-menu { position: fixed; z-index: 1000; display: flex; flex-direction: column; min-width: 210px; max-height: 280px; overflow-y: auto; padding: 4px; background: var(--bg-elevated); border: 1px solid var(--border-strong); border-radius: var(--radius-md); box-shadow: 0 8px 24px rgba(0,0,0,.45); animation: lp-rise .15s ease-out; }
+.lp-menu button { flex: none; text-align: left; padding: 7px 10px; border: 0; border-radius: var(--radius-sm); background: none; color: var(--text-primary); font: 14px var(--font-sans); cursor: pointer; }
+.lp-menu button:hover, .lp-menu button.active { background: var(--accent-soft); }
+.lp-bar { flex-direction: row; min-width: 0; max-width: calc(100vw - 16px); overflow-x: auto; }
+.lp-add { margin: 4px 6px 0 0; padding: 2px 8px; background: none; color: var(--text-muted); border: 1px dashed var(--border-strong); border-radius: var(--radius-sm); cursor: pointer; }
+.lp-add:hover { color: var(--text-primary); border-color: var(--accent); }
+#formattingToolbar .tb-btn.on { background: var(--accent-soft); color: var(--accent-bright); }
+
+/* ===== Подсказки ===== */
+.tip { position: fixed; z-index: 2000; pointer-events: none; display: flex; flex-wrap: wrap; align-items: center; gap: 2px 10px; max-width: min(280px, calc(100vw - 16px)); padding: 7px 10px; background: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--border-strong); border-radius: var(--radius-md); box-shadow: 0 6px 18px rgba(0,0,0,.4); font: 13px/1.4 var(--font-sans); }
+.tip b { font-weight: 600; }
+.tip kbd { font: 11px var(--font-mono); padding: 1px 5px; border: 1px solid var(--border-strong); border-radius: 4px; color: var(--accent-bright); }
+.tip small { flex-basis: 100%; font-size: 12px; color: var(--text-secondary); }
+
+/* ===== Перетаскивание как в Windows ===== */
+.lp-handle { touch-action: none; user-select: none; }
+.tree-drag-ghost { opacity: .88; transform-origin: top left; animation: lp-lift .14s ease-out; box-shadow: 0 12px 28px rgba(0,0,0,.45); pointer-events: none; }
+.tree-dragging { opacity: .35; }
+.tree-drop-inside { outline: 1px solid var(--accent-bright); background: var(--accent-soft) !important; }
+.lp-ghost { position: fixed; z-index: 1500; pointer-events: none; max-height: 180px; overflow: hidden; padding: 6px 8px; opacity: .82; background: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--accent); border-radius: var(--radius-md); box-shadow: 0 12px 28px rgba(0,0,0,.45); font: 15px/1.6 var(--font-sans); animation: lp-lift .14s ease-out; }
+.lp-shade { position: fixed; z-index: 900; pointer-events: none; background: var(--bg-deep); opacity: .6; }
+.lp-dropline { position: fixed; z-index: 1400; pointer-events: none; height: 3px !important; border-radius: 2px; background: var(--accent-bright); transition: top .1s ease-out; }
+.lp-dragging, .lp-dragging * { cursor: grabbing !important; user-select: none; }
+@keyframes lp-lift { from { transform: scale(.94); opacity: .3; } }
+
+/* ===== Галочки, маркеры и меню в стиле сайта ===== */
+.cm-content .md-checkbox { width: 17px; height: 17px; margin: 0 10px 0 0; vertical-align: -3px; display: inline-grid; place-content: center; border: 1.5px solid #57576e; border-radius: 5px; background-color: var(--bg-deep); cursor: pointer; transition: border-color .14s, background-color .14s; }
+.cm-content .md-checkbox:hover { border-color: var(--accent-bright); }
+.cm-content .md-checkbox:checked { background-color: var(--accent); border-color: var(--accent-bright); }
+.lp-bullet { margin: 0 16px 2px 5px; }
+.lp-menu { padding: 6px; border-radius: var(--radius-lg); }
+.lp-menu button { border: 1px solid transparent; border-radius: 8px; font-size: 12.5px; font-weight: 500; }
+.lp-menu button:hover { background: rgba(255,255,255,.05); }
+.lp-menu button.active { background: rgba(139,92,246,.14); border-color: rgba(167,139,250,.28); }
+.cm-editor, .lp-menu { scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+
+/* ===== Блоки ===== */
+#liveDocPane .cm-content { padding-left: 48px; }
+.lp-controls { position: absolute; left: 0; display: flex; gap: 2px; z-index: 5; }
+.lp-controls[hidden], .lp-hover[hidden] { display: none; }
+.lp-controls button { width: 22px; height: 24px; padding: 0; border: 0; border-radius: var(--radius-sm); background: none; color: var(--text-muted); font-size: 16px; cursor: pointer; }
+.lp-controls .lp-grip { cursor: grab; touch-action: none; }
+.lp-controls button:hover { background: var(--bg-hover); color: var(--text-primary); }
+.lp-hover { position: absolute; left: 46px; right: 0; border-radius: var(--radius-sm); background: rgba(255,255,255,.035); pointer-events: none; }
+.lp-hover.moving { background: var(--bg-deep); opacity: .6; }
+.lp-menu button.danger { color: var(--danger); }
+#liveDocPane .lp-callout, #liveDocPane .lp-code { padding: 0 14px; }
+.lp-callout-head { border-radius: 8px 8px 0 0; padding-top: 6px !important; }
+.lp-callout:not(:has(+ .lp-callout)) { border-bottom-right-radius: 8px; padding-bottom: 6px !important; }
+.lp-code:not(.lp-code + .lp-code) { border-radius: 8px 8px 0 0; padding-top: 8px !important; }
+.lp-code:not(:has(+ .lp-code)) { border-radius: 0 0 8px 8px; padding-bottom: 8px !important; }
+
+/* Отступы только внутри блока: внешние margin сбивали расчёт высоты, и подсветка с кликами съезжали */
+#liveDocPane .lp-block { display: flow-root; padding: 6px 10px; }
+#liveDocPane .lp-block > * { margin-top: 0; margin-bottom: 0; }
+#liveDocPane .lp-block .md-table-wrap table { margin: 0; }
+#liveDocPane .lp-gap { height: 10px; line-height: 10px; overflow: hidden; }
+#liveDocPane .lp-block td { height: 36px; }
+.lp-block .lp-add { visibility: hidden; font-size: 12px; }
+.lp-block:hover .lp-add, .lp-block:focus-within .lp-add { visibility: visible; }
+@media (hover: none) { .lp-block .lp-add { visibility: visible; } }
+
+/* ===== Меню по правой кнопке ===== */
+.lp-ctx { max-height: calc(100vh - 16px); }
+.lp-ctx hr { width: 100%; margin: 4px 0; border: 0; border-top: 1px solid var(--border-subtle); }
+.lp-ctx button:focus-visible { background: rgba(139,92,246,.14); outline: none; }
+.lp-ctx button.danger { color: var(--danger); }
+
+/* Как в Obsidian: сплошной документ без подсветки блоков и лишних кнопок */
+.lp-controls { left: 24px; }
+.lp-controls button:not(.lp-grip) { display: none; }
+.lp-controls .lp-grip { opacity: .5; }
+.lp-controls .lp-grip:hover { opacity: 1; }
+.lp-hover:not(.moving) { background: none; }
+#liveDocPane .lp-block { padding-top: 4px; padding-bottom: 4px; }
+
+/* ===== Картинки, поиск, сворачивание, разметка у курсора ===== */
+.lp-img { max-width: 100%; border-radius: var(--radius-md); vertical-align: top; }
+.lp-syn { color: var(--text-muted); font-weight: 400; }
+#liveDocPane .cm-gutters { background: none; border: 0; color: var(--text-muted); }
+#liveDocPane .cm-foldGutter span { cursor: pointer; opacity: 0; transition: opacity .15s; }
+#liveDocPane .cm-gutters:hover span, #liveDocPane .cm-foldGutter span[title="Unfold line"] { opacity: 1; }
+#liveDocPane .cm-panels { background: var(--bg-elevated); color: var(--text-primary); border: 1px solid var(--border-strong); border-radius: var(--radius-md); }
+#liveDocPane .cm-panels input[type="text"], #liveDocPane .cm-panels .cm-button { background: var(--bg-deep); background-image: none; color: var(--text-primary); border: 1px solid var(--border-strong); border-radius: var(--radius-sm); }
+#liveDocPane .cm-searchMatch { background: var(--lantern-soft); }
+
+/* ===== Таблицы: крестики и выделение ячейки ===== */
+#liveDocPane .lp-block { position: relative; }
+.lp-block .lp-add:nth-of-type(n) { margin-top: 6px; }
+.lp-block .lp-add[title^="Удалить"] { display: none; }
+.lp-cross { position: absolute; z-index: 3; width: 20px; height: 20px; padding: 0; display: grid; place-items: center; border: 1px solid var(--border-strong); border-radius: 50%; background: var(--bg-elevated); color: var(--text-secondary); font-size: 14px; line-height: 1; cursor: pointer; }
+.lp-cross[hidden] { display: none; }
+.lp-cross:hover { background: var(--danger); border-color: var(--danger); color: #fff; }
+#liveDocPane .lp-block :is(th, td):focus { outline: none; background: var(--accent-soft); box-shadow: inset 0 0 0 2px var(--accent); }
+
+/* ===== Вкладки и ручки таблицы ===== */
+.recent { position: sticky; top: 0; z-index: 6; display: flex; gap: 4px; overflow-x: auto; padding: 6px 12px; background: var(--bg-surface); border-bottom: 1px solid var(--border-subtle); }
+.recent button { flex: none; max-width: 180px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; padding: 4px 10px; border: 1px solid transparent; border-radius: var(--radius-sm); background: none; color: var(--text-muted); font: 12.5px var(--font-sans); cursor: pointer; }
+.recent button:hover { background: var(--bg-hover); }
+.recent button.on { background: var(--accent-soft); color: var(--text-primary); border-color: var(--border-strong); }
+.lp-cross.grip { cursor: grab; touch-action: none; font-size: 11px; }
+.lp-cross.grip:hover { background: var(--accent); border-color: var(--accent); }
+
+/* Вкладки не закреплены: уезжают вместе с текстом и ничего не перекрывают */
+.recent { position: static; background: none; border: 0; padding: 0 0 12px; }

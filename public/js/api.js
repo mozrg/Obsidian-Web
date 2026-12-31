@@ -63,13 +63,14 @@ export const api = {
       body: JSON.stringify({ title, folder, content })
     });
   },
-  updateNote({ id, title, folder, content, actionType, logActivity = true, diffBaseContent = null, diffBaseTitle = null }) {
+  updateNote({ id, title, folder, content, actionType, logActivity = true, diffBaseContent = null, diffBaseTitle = null, baseContent }) {
     return requestJson('/api/notes', {
       method: 'PUT',
       body: JSON.stringify({
         id,
         title,
         folder,
+        baseContent,
         content,
         actionType,
         logActivity,

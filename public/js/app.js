@@ -19,6 +19,14 @@ import {
   toggleContainerFold
 } from './markdown.js';
 import { KnowledgeGraph } from './graph.js';
+import { showNote, flashLine, cursorLine, toolbarTarget, editorView } from './livepreview.js';
+import { toggleWrap, setPrefix } from './tools.js';
+import './tooltips.js';
+import { flyBack, flip } from './dnd.js';
+import { makeLive } from './morph.js';
+import { treeMenu } from './ctxmenu.js';
+import { merge3 } from './merge.js';
+import { renameFolder, deleteFolder, renderRecent } from './workspace.js';
 
 const PREF_NAME_KEY = 'spirebound_user_name';
 const PREF_COLOR_KEY = 'spirebound_user_color';
@@ -263,6 +271,8 @@ const el = {
   toast: document.getElementById('toast')
 };
 
+makeLive(el.folderTree, el.tagsList, el.onlineAvatars, el.collabBanner, el.onlineUsersList, el.activityFeed);
+
 // ============================================================================
 // Helpers
 // ============================================================================
@@ -320,8 +330,11 @@ function snapshotsEqual(a, b) {
   return a && b && a.title === b.title && a.folder === b.folder && a.content === b.content;
 }
 
+const synced = new Map(); // версия заметки, от которой начаты несохранённые правки
+
 function pushUndoSnapshot(note, force = false) {
   if (!note) return;
+  if (!synced.has(note.id)) synced.set(note.id, note.content);
   const now = Date.now();
   if (!force && now - state.lastHistoryPushTs < 1200) return;
 
@@ -431,7 +444,8 @@ function getCursorLine() {
     const pos = el.markdownEditor.selectionStart || 0;
     return el.markdownEditor.value.slice(0, pos).split('\n').length;
   }
-  if (state.viewMode === 'live' && state.editingBlockPath !== null) {
+  if (state.viewMode === 'live') return cursorLine();
+  if (state.editingBlockPath !== null) {
     const blk = getNodeByPath(state.blockTree, state.editingBlockPath);
     if (blk) {
       const ta = state.activeInlineTextarea;
@@ -745,6 +759,10 @@ function applyRemoteNotes(remoteNotes, remoteVersion, remoteEpoch) {
     if (!isNewerEpoch && local) {
       // Never clobber the note we currently have unsaved edits on
       if (state.dirtyNoteId === rn.id) {
+        if (synced.has(rn.id)) {
+          local.content = merge3(synced.get(rn.id), local.content, rn.content);
+          synced.set(rn.id, rn.content);
+        }
         return local;
       }
       // Keep local note if it has a strictly higher confirmed revision
@@ -858,6 +876,7 @@ async function flushPendingSave(
       title: sentTitle,
       folder: sentFolder,
       content: sentContent,
+      baseContent: synced.get(note.id),
       actionType,
       logActivity: shouldLog,
       diffBaseContent: shouldLog ? baseContent : null,
@@ -877,6 +896,13 @@ async function flushPendingSave(
     state.version = Math.max(state.version, Number(res.version || state.version));
     state.resetEpoch = Math.max(state.resetEpoch, Number(res.resetEpoch || state.resetEpoch));
     state.activity = res.activity || state.activity;
+
+    const theirs = res.note.content;
+    if (userTypedMore) {
+      note.content = merge3(sentContent, note.content, theirs);
+      synced.set(noteId, theirs);
+    } else synced.delete(noteId);
+    if (theirs !== sentContent) requestAnimationFrame(() => renderActiveModeContent(true));
 
     if (!userTypedMore) {
       if (state.dirtyNoteId === noteId) state.dirtyNoteId = null;
@@ -1087,48 +1113,36 @@ function renderBlockTreeNode(block, noteTitleSet, peers) {
   `;
 }
 
-function renderLiveDocument(fromRemote = false) {
+function renderLiveDocument() {
   const note = getActiveNote();
-  if (!note) {
-    el.liveBlocksContainer.innerHTML = '';
-    state.blockTree = [];
-    state.flatBlocks = [];
-    return;
-  }
-
-  if (fromRemote && state.editingBlockPath !== null && state.activeInlineTextarea) {
-    updateLivePeerHighlights();
-    return;
-  }
-
-  state.blockTree = parseBlockTree(note.content);
+  el.liveBlocksContainer.classList.toggle('hidden', !note);
+  state.blockTree = note ? parseBlockTree(note.content) : [];
   state.flatBlocks = flattenBlockTree(state.blockTree);
-  const noteTitleSet = new Set(state.notes.map((n) => (n.title || '').toLowerCase()));
-  const peers = getPeersOnActiveNote();
-
-  if (state.blockTree.length === 0) {
-    el.liveBlocksContainer.innerHTML =
-      '<div class="empty-muted" style="padding:12px 0">Пустая заметка. Нажмите ниже, чтобы начать писать.</div>';
-    return;
-  }
-
-  el.liveBlocksContainer.innerHTML = state.blockTree
-    .map((block) => renderBlockTreeNode(block, noteTitleSet, peers))
-    .join('');
-
-  if (state.editingBlockPath !== null) {
-    const escapedPath = state.editingBlockPath.replace(/"/g, '\\"');
-    const ta = el.liveBlocksContainer.querySelector(`textarea[data-inline-editor="${escapedPath}"]`);
-    state.activeInlineTextarea = ta;
-    if (ta) {
-      autoSizeTextarea(ta);
-      wireInlineTextarea(ta, state.editingBlockPath);
+  if (!note) return;
+  renderRecent(el.liveDocPane, state.notes, note.id, selectNote);
+  showNote(el.liveBlocksContainer, note, {
+    titles: () => new Set(state.notes.map((n) => (n.title || '').toLowerCase())),
+    mermaid: (node) => requestAnimationFrame(() => renderMermaidDiagrams(node)),
+    noteTitles: () => state.notes.map((n) => n.title).filter(Boolean),
+    checkpoint: () => pushUndoSnapshot(getActiveNote(), true),
+    onLink: ({ wikilink, tag }) => (wikilink ? openOrCreateNoteByTitle(wikilink) : setTagFilter(tag)),
+    onChange: (content) => {
+      const active = getActiveNote();
+      if (!active) return;
+      pushUndoSnapshot(active);
+      if (state.editSessionBaseContent === null) {
+        state.editSessionBaseContent = active.content;
+        state.editSessionBaseTitle = active.title;
+      }
+      active.content = content;
+      active.updatedAt = Date.now();
+      active.updatedBy = state.user?.name || '';
+      scheduleSave('edited');
+    },
+    onBlur: () => {
+      if (state.editSessionBaseContent !== null) flushPendingSave('edited', { logActivity: true });
     }
-  } else {
-    state.activeInlineTextarea = null;
-  }
-
-  renderMermaidDiagrams(el.liveBlocksContainer);
+  });
 }
 
 function updateLivePeerHighlights() {
@@ -1364,6 +1378,14 @@ function handleDropBlock(sourcePath, targetPath, position) {
 }
 
 function appendNewBlockAndEdit(initialText = '') {
+  const view = state.viewMode === 'live' && getActiveNote() && toolbarTarget();
+  if (view) {
+    const text = view.value;
+    const gap = !text || text.endsWith('\n\n') ? '' : text.endsWith('\n') ? '\n' : '\n\n';
+    view.setRangeText(gap + initialText, text.length, text.length, 'select');
+    view.focus();
+    return;
+  }
   commitActiveBlockIfNeeded(false);
   const note = getActiveNote();
   if (!note) return;
@@ -1729,17 +1751,9 @@ function findBlockPathForLine(oneBasedLine) {
 }
 
 function flashAndScrollBlock(blockPath) {
-  state.highlightedBlockPath = blockPath;
-  renderLiveDocument(false);
-  requestAnimationFrame(() => {
-    const escapedPath = String(blockPath).replace(/"/g, '\\"');
-    const blockEl = el.liveBlocksContainer.querySelector(
-      `.live-block[data-block-path="${escapedPath}"]`
-    );
-    if (blockEl) {
-      blockEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    }
-  });
+  renderLiveDocument();
+  const block = getNodeByPath(state.blockTree, blockPath);
+  if (block) flashLine(block.startLine + 1);
 }
 
 function scrollSourceEditorToLine(oneBasedLine) {
@@ -2018,6 +2032,10 @@ function flattenTreeNotesInVisualOrder(node) {
 }
 
 function renderFolderTree() {
+  flip(el.folderTree, drawFolderTree);
+}
+
+function drawFolderTree() {
   const filtered = getFilteredNotes();
   el.vaultCountMeta.textContent = `${state.notes.length} заметок`;
 
@@ -2029,7 +2047,7 @@ function renderFolderTree() {
   }
 
   if (filtered.length === 0) {
-    el.folderTree.innerHTML = '<div class="empty-muted" style="padding:12px">Заметки не найдены</div>';
+    el.folderTree.liveHTML = '<div class="empty-muted" style="padding:12px">Заметки не найдены</div>';
     return;
   }
 
@@ -2093,7 +2111,7 @@ function renderFolderTree() {
     </div>
   `;
 
-  el.folderTree.innerHTML = rootDropHtml + renderNode(tree);
+  el.folderTree.liveHTML = rootDropHtml + renderNode(tree);
 }
 
 function renderTags() {
@@ -2105,10 +2123,10 @@ function renderTags() {
   }
   const sorted = Object.entries(counts).sort((a, b) => b[1] - a[1]);
   if (sorted.length === 0) {
-    el.tagsList.innerHTML = '<span class="empty-muted">Нет тегов</span>';
+    el.tagsList.liveHTML = '<span class="empty-muted">Нет тегов</span>';
     return;
   }
-  el.tagsList.innerHTML = sorted
+  el.tagsList.liveHTML = sorted
     .map(
       ([tag, count]) =>
         `<button type="button" class="tag-btn ${state.tagFilter === tag ? 'active' : ''}" data-tag="${escapeHtml(tag)}">${escapeHtml(tag)} <span style="opacity:0.65">${count}</span></button>`
@@ -2170,7 +2188,7 @@ function renderPresenceAndActivity() {
   el.onlineCountLabel.textContent = `${users.length} онлайн`;
   el.tabOnlineBadge.textContent = users.length;
 
-  el.onlineAvatars.innerHTML = users
+  el.onlineAvatars.liveHTML = users
     .slice(0, 5)
     .map(
       (u) =>
@@ -2181,7 +2199,7 @@ function renderPresenceAndActivity() {
   const peersHere = getPeersOnActiveNote();
   if (peersHere.length > 0) {
     el.collabBanner.classList.remove('hidden');
-    el.collabBanner.innerHTML = peersHere
+    el.collabBanner.liveHTML = peersHere
       .map(
         (p) =>
           `<span><span class="presence-dot ${p.isTyping ? 'typing' : ''}" style="background:${escapeHtml(p.color)};margin-right:5px"></span><strong>${escapeHtml(p.name)}</strong> ${p.isTyping ? `сейчас печатает (строка ${p.cursorLine})` : `просматривает эту заметку`}</span>`
@@ -2192,9 +2210,9 @@ function renderPresenceAndActivity() {
   }
 
   if (users.length === 0) {
-    el.onlineUsersList.innerHTML = '<div class="empty-muted">Никого нет онлайн</div>';
+    el.onlineUsersList.liveHTML = '<div class="empty-muted">Никого нет онлайн</div>';
   } else {
-    el.onlineUsersList.innerHTML = users
+    el.onlineUsersList.liveHTML = users
       .map((u) => {
         const isMe = u.uid === state.user?.uid;
         return `
@@ -2235,9 +2253,9 @@ function renderPresenceAndActivity() {
   }
 
   if (feed.length === 0) {
-    el.activityFeed.innerHTML = '<div class="empty-muted">Пока нет событий</div>';
+    el.activityFeed.liveHTML = '<div class="empty-muted">Пока нет событий</div>';
   } else {
-    el.activityFeed.innerHTML = feed
+    el.activityFeed.liveHTML = feed
       .slice(0, 30)
       .map((item) => {
         const selected = state.inspectedActivity?.id === item.id;
@@ -2346,16 +2364,11 @@ function closeMobileSidebars() {
 
 function getActiveTextareaForToolbar() {
   if (state.viewMode === 'source') return el.markdownEditor;
-  if (state.viewMode === 'live') {
-    if (!state.activeInlineTextarea) {
-      appendNewBlockAndEdit('');
-    }
-    return state.activeInlineTextarea;
-  }
-  return null;
+  return state.viewMode === 'live' ? toolbarTarget() : null;
 }
 
 function insertWrap(before, after) {
+  if (state.viewMode === 'live' && editorView() && !before.includes('\n')) return toggleWrap(editorView(), before, after);
   const ed = getActiveTextareaForToolbar();
   if (!ed) return;
   const start = ed.selectionStart;
@@ -2367,6 +2380,7 @@ function insertWrap(before, after) {
 }
 
 function insertLinePrefix(prefix) {
+  if (state.viewMode === 'live' && editorView()) return setPrefix(editorView(), prefix);
   const ed = getActiveTextareaForToolbar();
   if (!ed) return;
   const start = ed.selectionStart;
@@ -2463,7 +2477,8 @@ function renderQuickSwitcher() {
     (n) =>
       !q ||
       (n.title || '').toLowerCase().includes(q) ||
-      (n.folder || '').toLowerCase().includes(q)
+      (n.folder || '').toLowerCase().includes(q) ||
+      (n.content || '').replace(/data:image[^)]*/g, '').toLowerCase().includes(q)
   );
   state.switcherIndex = Math.min(state.switcherIndex, Math.max(0, matches.length - 1));
   if (matches.length === 0) {
@@ -2475,7 +2490,7 @@ function renderQuickSwitcher() {
       (n, idx) => `
         <button type="button" class="switcher-item ${idx === state.switcherIndex ? 'selected' : ''}" data-note-id="${escapeHtml(n.id)}">
           <span>${escapeHtml(n.title)}</span>
-          <span class="switcher-folder">${escapeHtml(n.folder || 'Корень')}</span>
+          <span class="switcher-folder">${q && !(n.title || '').toLowerCase().includes(q) ? escapeHtml(((t, i) => (i < 0 ? '' : `…${t.slice(Math.max(0, i - 20), i + 40)}… · `))((n.content || '').replace(/data:image[^)]*/g, '').replace(/\n/g, ' '), (n.content || '').replace(/data:image[^)]*/g, '').toLowerCase().indexOf(q))) : ''}${escapeHtml(n.folder || 'Корень')}</span>
         </button>
       `
     )
@@ -2655,6 +2670,7 @@ el.liveBlocksContainer.addEventListener('click', (e) => {
 
 // Clicking empty canvas outside active block commits it cleanly back to rendered Obsidian Markdown
 el.liveDocPane.addEventListener('mousedown', (e) => {
+  if (e.target.closest('.cm-editor')) return;
   if (state.editingBlockPath === null) return;
   if (e.target.closest('.live-block.editing')) return;
   if (e.target.closest('#appendBlockArea')) return;
@@ -3194,7 +3210,8 @@ function stopTreeDrag(commit) {
   clearTreeHoverExpand();
 
   if (treeDrag.ghostEl) {
-    treeDrag.ghostEl.remove();
+    if (drop) treeDrag.ghostEl.remove();
+    else flyBack(treeDrag.ghostEl, el.folderTree.querySelector('.tree-dragging')?.getBoundingClientRect());
     treeDrag.ghostEl = null;
   }
 
@@ -5081,3 +5098,32 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('resize', () => graph?.resize());
 
 initAuth();
+
+document.getElementById('formattingToolbar').addEventListener('mousedown', (e) => e.preventDefault());
+
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && treeDrag.active) { e.preventDefault(); e.stopPropagation(); stopTreeDrag(false); }
+}, true);
+
+treeMenu(el.folderTree, {
+  find: (id) => state.notes.find((n) => n.id === id),
+  open: (id) => selectNote(id),
+  rename: (id) => { selectNote(id); el.noteTitleInput.focus(); el.noteTitleInput.select(); },
+  duplicate: (n) => createNoteImmediate(`${n.title} (копия)`, n.folder || '', n.content),
+  create: (folder) => { openNewNoteModal(); el.newNoteFolderInput.value = folder; },
+  remove: (id) => askDeleteNote(id),
+  toast: showToast,
+  renameFolder: (path) => renameFolder(folderApp, path),
+  deleteFolder: (path) => deleteFolder(folderApp, path)
+});
+const folderApp = {
+  notes: () => state.notes,
+  toast: showToast,
+  confirm: openConfirm,
+  forget: (id) => {
+    state.notes = state.notes.filter((n) => n.id !== id);
+    if (state.dirtyNoteId === id) state.dirtyNoteId = null;
+    if (state.activeNoteId === id) state.activeNoteId = state.notes[0]?.id || null;
+  },
+  refresh: () => { persistLocalCache(); renderAll(false); runSyncNow(); }
+};
