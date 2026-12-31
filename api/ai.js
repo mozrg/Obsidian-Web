@@ -1,10 +1,12 @@
 import { readJsonBody, requireAuth, sendJson } from './_lib/auth.js';
+import { getVaultData } from './_lib/store.js';
 
 const GEMINI_INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1/interactions';
 
 const ALLOWED_TEXT_MODELS = new Set([
-  'gemini-helium',
   'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-helium',
   'gemini-4-neon'
 ]);
 
@@ -15,9 +17,13 @@ const ALLOWED_IMAGE_MODELS = new Set([
 ]);
 
 const ALLOWED_RATIOS = new Set(['1:1', '3:4', '4:3', '16:9', '9:16']);
+const ALLOWED_SCOPES = new Set(['all', 'note', 'none']);
+
+const MAX_FULL_VAULT_CHARS = 220_000;
+const MAX_SINGLE_NOTE_CHARS = 24_000;
 
 const SYSTEM_INSTRUCTION =
-  'Ты — ведущий геймдизайнер и технический ассистент проекта Spirebound (кооперативный 3D action-roguelike в Roblox в сеттинге мрачного средневекового фольклора и высокого фэнтези: Великий Колокольный Шпиль, Последний Приют, Cult of the Lamb × Binding of Isaac, 8 классов с 3 ветками подклассов). Отвечай по-русски, живо, конкретно и структурированно в Obsidian Markdown (списки, таблицы, [[вики-ссылки]], блоки кода Luau). Без лишней воды.';
+  'Ты — ведущий геймдизайнер и технический ассистент проекта Spirebound (кооперативный 3D action-roguelike в Roblox в сеттинге мрачного средневекового фольклора и высокого фэнтези). У тебя есть доступ к полной живой базе знаний сайта Obsidian Web (все заметки проекта, системы, классы, реликвии, промпты, баги и журнал). Всегда опирайся на реальные заметки и свежие правки команды из контекста, находи связи между системами и ссылайся на заметки через [[Название заметки]]. Отвечай по-русски, живо, конкретно и структурированно в Obsidian Markdown (списки, таблицы, callout-блоки, код Luau). Без лишней воды.';
 
 function resolveApiKey(req) {
   const envKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -53,28 +59,101 @@ function extractInteractionOutputs(data) {
   };
 }
 
-function buildConversationInput({ prompt, history, noteTitle, noteContent, includeNoteContext, userName }) {
-  const parts = [];
+function buildFullVaultContext({ vaultNotes, vaultVersion, activeNoteId, activeNoteTitle, activeNoteContent, includePrompts, includeUnsaved }) {
+  let matchedActive = false;
+  const merged = (vaultNotes || []).map((n) => {
+    const isMatch =
+      (activeNoteId && n.id === activeNoteId) ||
+      (!matchedActive && activeNoteTitle && n.title === activeNoteTitle);
+    if (isMatch) {
+      matchedActive = true;
+      if (includeUnsaved && typeof activeNoteContent === 'string' && activeNoteContent.length > 0) {
+        return {
+          ...n,
+          title: activeNoteTitle || n.title,
+          content: activeNoteContent,
+          _isActive: true
+        };
+      }
+      return { ...n, _isActive: true };
+    }
+    return n;
+  });
 
-  if (includeNoteContext && noteContent) {
-    parts.push(
-      `[Контекст открытой заметки «${noteTitle || 'Без названия'}»]\n${noteContent.slice(0, 10000)}\n[Конец контекста заметки]`
-    );
+  if (!matchedActive && includeUnsaved && activeNoteTitle && typeof activeNoteContent === 'string' && activeNoteContent.length > 0) {
+    merged.push({
+      id: activeNoteId || '__unsaved_open__',
+      title: activeNoteTitle,
+      folder: '',
+      content: activeNoteContent,
+      _isActive: true
+    });
   }
 
-  if (Array.isArray(history) && history.length > 0) {
-    const recent = history.slice(-10);
-    const transcript = recent
-      .map((m) => {
-        const who = m.role === 'user' ? userName || 'Пользователь' : 'Ассистент';
-        return `${who}: ${String(m.text || '').slice(0, 2500)}`;
-      })
-      .join('\n\n');
-    parts.push(`[Предыдущие сообщения диалога]\n${transcript}\n[Конец истории]`);
+  const filtered = merged.filter((n) => {
+    if (!includePrompts && (n.folder === 'Промпты' || String(n.folder || '').startsWith('Промпты/'))) {
+      return false;
+    }
+    return true;
+  });
+
+  // Put active note at the very end so it is freshest in attention and never truncated
+  const ordered = [
+    ...filtered.filter((n) => !n._isActive),
+    ...filtered.filter((n) => n._isActive)
+  ];
+
+  const tocLines = ordered.map((n) => {
+    const loc = n.folder ? `${n.folder}/${n.title}` : n.title;
+    const marker = n._isActive ? ' [ОТКРЫТА СЕЙЧАС]' : '';
+    return `- ${loc}${marker}`;
+  });
+
+  const sections = [];
+  let usedChars = 0;
+
+  // Reserve room for active note first if present
+  const activeNote = ordered.find((n) => n._isActive);
+  const activeReserve = activeNote ? Math.min(MAX_SINGLE_NOTE_CHARS, (activeNote.content || '').length + 200) : 0;
+  const nonActiveBudget = Math.max(40_000, MAX_FULL_VAULT_CHARS - activeReserve);
+
+  for (const n of ordered) {
+    const isActive = Boolean(n._isActive);
+    const header = `\n=== ЗАМЕТКА: «${n.title}»${n.folder ? ` (папка: ${n.folder})` : ' (корень)'}${isActive ? ' [ОТКРЫТА СЕЙЧАС]' : ''} ===\n`;
+    const body = String(n.content || '').trim();
+    const limit = isActive ? MAX_FULL_VAULT_CHARS - usedChars : nonActiveBudget - usedChars;
+
+    if (limit <= 120) {
+      sections.push(`${header}[Содержимое сокращено из-за лимита контекста]`);
+      continue;
+    }
+
+    const slice = body.length > limit ? `${body.slice(0, limit)}\n...[сокращено]` : body;
+    sections.push(`${header}${slice}`);
+    usedChars += header.length + slice.length;
   }
 
-  parts.push(`Новое сообщение (${userName || 'Пользователь'}):\n${prompt}`);
-  return parts.join('\n\n');
+  return {
+    text: `[ПОЛНЫЙ КОНТЕКСТ САЙТА SPIREBOUND • версия v${vaultVersion} • заметок: ${ordered.length}]\nОглавление всех заметок:\n${tocLines.join('\n')}\n${sections.join('\n')}\n[КОНЕЦ БАЗЫ ЗНАНИЙ САЙТА]`,
+    notesCount: ordered.length
+  };
+}
+
+function buildSingleNoteContext({ noteTitle, noteContent }) {
+  if (!noteContent) return '';
+  return `[Контекст открытой заметки «${noteTitle || 'Без названия'}»]\n${noteContent.slice(0, MAX_SINGLE_NOTE_CHARS)}\n[Конец контекста заметки]`;
+}
+
+function buildHistoryTranscript(history, userName) {
+  if (!Array.isArray(history) || history.length === 0) return '';
+  const recent = history.slice(-12);
+  const transcript = recent
+    .map((m) => {
+      const who = m.role === 'user' ? userName || 'Пользователь' : 'Ассистент';
+      return `${who}: ${String(m.text || '').slice(0, 3000)}`;
+    })
+    .join('\n\n');
+  return `[Предыдущие сообщения диалога]\n${transcript}\n[Конец истории]`;
 }
 
 function writeSse(res, obj) {
@@ -89,34 +168,125 @@ async function handleStreamingChat(req, res, session, body, key) {
     return sendJson(res, 400, { error: 'Введите сообщение' });
   }
 
-  const model = ALLOWED_TEXT_MODELS.has(body.model) ? body.model : 'gemini-helium';
+  const model = ALLOWED_TEXT_MODELS.has(body.model) ? body.model : 'gemini-3.5-flash-lite';
   const prevId =
     typeof body.previousInteractionId === 'string' && body.previousInteractionId.trim()
       ? body.previousInteractionId.trim()
       : null;
 
+  // Backwards-compatible scope resolution: defaults to 'all' (full site!)
+  let contextScope = ALLOWED_SCOPES.has(body.contextScope) ? body.contextScope : null;
+  if (!contextScope) {
+    contextScope = body.includeNoteContext === false ? 'none' : 'all';
+  }
+  const includePrompts = body.includePrompts !== false;
+  const includeUnsaved = body.includeUnsaved !== false;
+
+  const noteId = typeof body.noteId === 'string' ? body.noteId : '';
   const noteTitle = typeof body.noteTitle === 'string' ? body.noteTitle.slice(0, 140) : '';
   const noteContent = typeof body.noteContent === 'string' ? body.noteContent : '';
-  const includeNoteContext = Boolean(body.includeNoteContext);
+  const prevContextVersion = Number.isFinite(Number(body.contextVaultVersion))
+    ? Number(body.contextVaultVersion)
+    : null;
+  const prevContextKey = typeof body.contextKey === 'string' ? body.contextKey : '';
 
-  const thinkingLevel = model === 'gemini-3.5-flash-lite' ? 'minimal' : 'low';
+  const thinkingLevel =
+    model === 'gemini-3.5-flash-lite' || model === 'gemini-3.1-flash-lite' ? 'minimal' : 'low';
+
+  // Start SSE stream immediately so Vercel never triggers a 10s TTFB 504 timeout
+  res.statusCode = 200;
+  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-cache, no-transform');
+  res.setHeader('Connection', 'keep-alive');
+  res.setHeader('X-Accel-Buffering', 'no');
+  res.flushHeaders?.();
+
+  let vault = null;
+  let contextNotesCount = 0;
+
+  if (contextScope === 'all') {
+    writeSse(res, { type: 'status', text: 'Читаю все заметки сайта...' });
+    try {
+      vault = await getVaultData();
+    } catch (err) {
+      console.error('/api/ai getVaultData error:', err);
+      vault = null;
+    }
+  } else {
+    writeSse(res, { type: 'status', text: 'Подключение к Gemini...' });
+  }
+
+  const currentVaultVersion = vault ? Number(vault.version || 1) : null;
+  const currentContextKey = `${contextScope}:${includePrompts ? '1' : '0'}`;
+
+  const composeFullInput = (includeHistory) => {
+    const parts = [];
+    if (contextScope === 'all' && vault?.notes?.length) {
+      const built = buildFullVaultContext({
+        vaultNotes: vault.notes,
+        vaultVersion: currentVaultVersion,
+        activeNoteId: noteId,
+        activeNoteTitle: noteTitle,
+        activeNoteContent: noteContent,
+        includePrompts,
+        includeUnsaved
+      });
+      contextNotesCount = built.notesCount;
+      parts.push(built.text);
+    } else if (contextScope === 'note' && noteContent) {
+      contextNotesCount = 1;
+      parts.push(buildSingleNoteContext({ noteTitle, noteContent }));
+    }
+
+    if (includeHistory) {
+      const hist = buildHistoryTranscript(body.history, session.name);
+      if (hist) parts.push(hist);
+    }
+
+    parts.push(`Сообщение (${session.name || 'Пользователь'}):\n${prompt}`);
+    return parts.join('\n\n');
+  };
 
   let inputText;
   if (prevId) {
-    inputText =
-      includeNoteContext && noteContent
-        ? `[Актуальная заметка «${noteTitle}»]\n${noteContent.slice(0, 8000)}\n\n---\n${prompt}`
-        : prompt;
+    // Stateful continuation: only re-send full vault if vault version or scope changed!
+    const scopeChanged = prevContextKey && prevContextKey !== currentContextKey;
+    const vaultChanged =
+      contextScope === 'all' &&
+      currentVaultVersion !== null &&
+      prevContextVersion !== currentVaultVersion;
+
+    if (scopeChanged || vaultChanged) {
+      inputText = composeFullInput(false);
+    } else if (contextScope === 'all') {
+      const total = vault?.notes
+        ? vault.notes.filter((n) => includePrompts || n.folder !== 'Промпты').length
+        : 0;
+      contextNotesCount = total;
+      const openNotePatch =
+        includeUnsaved && noteTitle && noteContent
+          ? `[Актуальная открытая заметка «${noteTitle}»]\n${noteContent.slice(0, 12_000)}\n\n---\n`
+          : noteTitle
+            ? `[Сейчас открыта заметка: «${noteTitle}»]\n\n`
+            : '';
+      inputText = `${openNotePatch}${prompt}`;
+    } else if (contextScope === 'note' && noteContent) {
+      contextNotesCount = 1;
+      inputText = `${buildSingleNoteContext({ noteTitle, noteContent })}\n\n---\n${prompt}`;
+    } else {
+      inputText = prompt;
+    }
   } else {
-    inputText = buildConversationInput({
-      prompt,
-      history: body.history,
-      noteTitle,
-      noteContent,
-      includeNoteContext,
-      userName: session.name
-    });
+    inputText = composeFullInput(true);
   }
+
+  writeSse(res, {
+    type: 'status',
+    text:
+      contextScope === 'all' && contextNotesCount > 0
+        ? `Анализирую базу (${contextNotesCount} зам.)...`
+        : 'Подключение к Gemini...'
+  });
 
   const payload = {
     model,
@@ -132,20 +302,23 @@ async function handleStreamingChat(req, res, session, body, key) {
     payload.previous_interaction_id = prevId;
   }
 
-  // Start SSE stream immediately so Vercel never triggers a 10s TTFB 504 timeout
-  res.statusCode = 200;
-  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no');
-  res.flushHeaders?.();
-  writeSse(res, { type: 'status', text: 'Подключение к Gemini...' });
-
   const upstreamAbort = new AbortController();
   const onClientClose = () => {
     if (!res.writableEnded) upstreamAbort.abort();
   };
   req.on?.('close', onClientClose);
+
+  // Keep Vercel/proxy SSE stream warm while waiting for model thinking
+  const heartbeat = setInterval(() => {
+    if (!res.writableEnded) {
+      res.write(': ping\n\n');
+    }
+  }, 2500);
+
+  const cleanup = () => {
+    clearInterval(heartbeat);
+    req.off?.('close', onClientClose);
+  };
 
   const callUpstream = async (reqPayload) =>
     fetch(GEMINI_INTERACTIONS_URL, {
@@ -162,24 +335,17 @@ async function handleStreamingChat(req, res, session, body, key) {
   try {
     upstream = await callUpstream(payload);
 
-    // If previous_interaction_id expired or mismatched model, automatically retry stateless with history!
+    // If previous_interaction_id expired or mismatched model, automatically retry stateless with full vault + history!
     if (!upstream.ok && prevId) {
       const fallbackPayload = {
         ...payload,
-        input: buildConversationInput({
-          prompt,
-          history: body.history,
-          noteTitle,
-          noteContent,
-          includeNoteContext,
-          userName: session.name
-        })
+        input: composeFullInput(true)
       };
       delete fallbackPayload.previous_interaction_id;
       upstream = await callUpstream(fallbackPayload);
     }
   } catch (fetchErr) {
-    req.off?.('close', onClientClose);
+    cleanup();
     if (fetchErr?.name === 'AbortError') {
       if (!res.writableEnded) res.end();
       return;
@@ -190,7 +356,7 @@ async function handleStreamingChat(req, res, session, body, key) {
   }
 
   if (!upstream.ok || !upstream.body) {
-    req.off?.('close', onClientClose);
+    cleanup();
     const errRaw = await upstream.text().catch(() => '');
     let msg = `Ошибка Google AI Studio (HTTP ${upstream.status})`;
     try {
@@ -209,6 +375,39 @@ async function handleStreamingChat(req, res, session, body, key) {
   let buffer = '';
   let interactionId = null;
 
+  const processLine = (rawLine) => {
+    const line = rawLine.trim();
+    if (!line.startsWith('data:')) return;
+    const dataStr = line.slice(5).trim();
+    if (!dataStr || dataStr === '[DONE]') return;
+
+    let ev;
+    try {
+      ev = JSON.parse(dataStr);
+    } catch {
+      return;
+    }
+
+    if (ev.interaction?.id) {
+      interactionId = ev.interaction.id;
+    } else if (ev.interaction_id) {
+      interactionId = ev.interaction_id;
+    }
+
+    if (ev.event_type === 'step.start' && ev.step?.type === 'thought') {
+      writeSse(res, { type: 'status', text: 'Gemini обдумывает ответ...' });
+    } else if ((ev.event_type === 'step.delta' || ev.event_type === 'content.delta') && ev.delta) {
+      if (ev.delta.type === 'text' && ev.delta.text) {
+        writeSse(res, { type: 'delta', text: ev.delta.text });
+      } else if (ev.delta.type === 'thought_summary' && ev.delta.content?.text) {
+        writeSse(res, { type: 'status', text: 'Формирую ответ...' });
+      }
+    } else if (ev.event_type === 'error' || ev.error) {
+      const errMsg = ev.error?.message || ev.message || 'Ошибка генерации ответа';
+      writeSse(res, { type: 'error', error: errMsg });
+    }
+  };
+
   try {
     while (true) {
       const { value, done } = await reader.read();
@@ -217,38 +416,13 @@ async function handleStreamingChat(req, res, session, body, key) {
 
       const lines = buffer.split('\n');
       buffer = lines.pop() || '';
-
       for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line.startsWith('data:')) continue;
-        const dataStr = line.slice(5).trim();
-        if (!dataStr || dataStr === '[DONE]') continue;
-
-        let ev;
-        try {
-          ev = JSON.parse(dataStr);
-        } catch {
-          continue;
-        }
-
-        if (ev.interaction?.id) {
-          interactionId = ev.interaction.id;
-        } else if (ev.interaction_id) {
-          interactionId = ev.interaction_id;
-        }
-
-        if (ev.event_type === 'step.start' && ev.step?.type === 'thought') {
-          writeSse(res, { type: 'status', text: 'Gemini обдумывает ответ...' });
-        } else if (ev.event_type === 'step.delta' && ev.delta) {
-          if (ev.delta.type === 'text' && ev.delta.text) {
-            writeSse(res, { type: 'delta', text: ev.delta.text });
-          } else if (ev.delta.type === 'thought_summary' && ev.delta.content?.text) {
-            writeSse(res, { type: 'status', text: 'Формирую ответ...' });
-          }
-        } else if (ev.event_type === 'error' || ev.error) {
-          const errMsg = ev.error?.message || ev.message || 'Ошибка генерации ответа';
-          writeSse(res, { type: 'error', error: errMsg });
-        }
+        processLine(rawLine);
+      }
+    }
+    if (buffer.trim()) {
+      for (const rawLine of buffer.split('\n')) {
+        processLine(rawLine);
       }
     }
   } catch (streamErr) {
@@ -257,10 +431,18 @@ async function handleStreamingChat(req, res, session, body, key) {
       writeSse(res, { type: 'error', error: 'Поток ответа прерван. Попробуйте ещё раз.' });
     }
   } finally {
-    req.off?.('close', onClientClose);
+    cleanup();
   }
 
-  writeSse(res, { type: 'done', interactionId, model });
+  writeSse(res, {
+    type: 'done',
+    interactionId,
+    model,
+    contextScope,
+    contextNotesCount,
+    contextVaultVersion: currentVaultVersion,
+    contextKey: currentContextKey
+  });
   if (!res.writableEnded) res.end();
 }
 
@@ -338,14 +520,15 @@ export default async function handler(req, res) {
     return sendJson(res, 200, {
       configured: hasEnvKey,
       textModels: [
-        { id: 'gemini-helium', label: 'Gemini Helium (Быстрый)' },
-        { id: 'gemini-3.5-flash-lite', label: 'Gemini 3.5 Flash-Lite (Молниеносный)' },
-        { id: 'gemini-4-neon', label: 'Gemini 4 Neon (Мощный)' }
+        { id: 'gemini-3.5-flash-lite', label: '3.5 Flash-Lite', desc: 'Быстрый и стабильный по всей базе (~5 сек)' },
+        { id: 'gemini-3.1-flash-lite', label: '3.1 Flash-Lite', desc: 'Самые быстрые ответы (~4 сек)' },
+        { id: 'gemini-helium', label: 'Gemini Helium', desc: 'Глубокий геймдизайн (дольше думает)' },
+        { id: 'gemini-4-neon', label: 'Gemini 4 Neon', desc: 'Макс. анализ и Luau-код (дольше думает)' }
       ],
       imageModels: [
-        { id: 'gemini-nano-banana-2.1', label: 'Nano Banana 2.1' },
-        { id: 'gemini-3.1-flash-lite-image', label: 'Nano Banana 2 Lite' },
-        { id: 'gemini-nano-banana-3', label: 'Nano Banana 3 (Paid)' }
+        { id: 'gemini-nano-banana-2.1', label: 'Nano Banana 2.1', desc: 'Оптимальное качество и скорость' },
+        { id: 'gemini-3.1-flash-lite-image', label: 'Nano Banana 2 Lite', desc: 'Ультрабыстрые наброски' },
+        { id: 'gemini-nano-banana-3', label: 'Nano Banana 3', desc: 'Макс. детализация (Paid)' }
       ]
     });
   }
@@ -375,6 +558,6 @@ export default async function handler(req, res) {
       return sendJson(res, 500, { error: 'Ошибка соединения с Google AI Studio' });
     }
     writeSse(res, { type: 'error', error: 'Ошибка соединения с Google AI Studio' });
-    res.end();
+    if (!res.writableEnded) res.end();
   }
 }

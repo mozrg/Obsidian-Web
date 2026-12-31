@@ -25,6 +25,7 @@ const PREF_COLOR_KEY = 'spirebound_user_color';
 const VAULT_CACHE_KEY = 'spirebound_vault_cache_v3';
 const SESSION_AI_KEY = 'spirebound_session_gemini_key';
 const AI_CHAT_STORAGE_KEY = 'spirebound_ai_chat_history_v1';
+const AI_PREFS_STORAGE_KEY = 'spirebound_ai_prefs_v1';
 const SYNC_ACTIVE_MS = 650;
 const SYNC_IDLE_MS = 2400;
 const SAVE_DEBOUNCE_MS = 180;
@@ -71,6 +72,13 @@ const state = {
   switcherIndex: 0,
   aiConfigured: false,
   aiTab: 'chat',
+  aiTextModel: 'gemini-3.5-flash-lite',
+  aiImageModel: 'gemini-nano-banana-2.1',
+  aiContextScope: 'all', // 'all' | 'note' | 'none'
+  aiIncludePrompts: true,
+  aiIncludeUnsaved: true,
+  aiContextVaultVersion: null,
+  aiContextKey: '',
   aiAspectRatio: '1:1',
   aiMessages: [],
   aiInteractionId: null,
@@ -216,20 +224,36 @@ const el = {
   closeAiDrawerBtn: document.getElementById('closeAiDrawerBtn'),
   aiNewChatBtn: document.getElementById('aiNewChatBtn'),
   aiWideToggleBtn: document.getElementById('aiWideToggleBtn'),
-  aiTextModelSelect: document.getElementById('aiTextModelSelect'),
+  aiModelDropdown: document.getElementById('aiModelDropdown'),
+  aiModelDropdownBtn: document.getElementById('aiModelDropdownBtn'),
+  aiModelTriggerIcon: document.getElementById('aiModelTriggerIcon'),
+  aiModelTriggerLabel: document.getElementById('aiModelTriggerLabel'),
+  aiModelMenu: document.getElementById('aiModelMenu'),
   aiKeyBanner: document.getElementById('aiKeyBanner'),
   aiSessionKeyInput: document.getElementById('aiSessionKeyInput'),
   saveSessionKeyBtn: document.getElementById('saveSessionKeyBtn'),
   aiTabChat: document.getElementById('aiTabChat'),
   aiTabImage: document.getElementById('aiTabImage'),
   aiChatMessages: document.getElementById('aiChatMessages'),
+  aiContextDropdown: document.getElementById('aiContextDropdown'),
+  aiContextDropdownBtn: document.getElementById('aiContextDropdownBtn'),
+  aiContextTriggerIcon: document.getElementById('aiContextTriggerIcon'),
+  aiContextTriggerLabel: document.getElementById('aiContextTriggerLabel'),
+  aiContextCountBadge: document.getElementById('aiContextCountBadge'),
+  aiContextMenu: document.getElementById('aiContextMenu'),
+  aiContextStats: document.getElementById('aiContextStats'),
   aiContextNoteName: document.getElementById('aiContextNoteName'),
+  aiContextOptionsGroup: document.getElementById('aiContextOptionsGroup'),
+  aiIncludePromptsCheck: document.getElementById('aiIncludePromptsCheck'),
+  aiIncludeUnsavedCheck: document.getElementById('aiIncludeUnsavedCheck'),
   aiChatInput: document.getElementById('aiChatInput'),
-  aiIncludeNoteCheck: document.getElementById('aiIncludeNoteCheck'),
   aiChatSendBtn: document.getElementById('aiChatSendBtn'),
   aiChatStopBtn: document.getElementById('aiChatStopBtn'),
   aiImagePromptInput: document.getElementById('aiImagePromptInput'),
-  aiImageModelSelect: document.getElementById('aiImageModelSelect'),
+  aiImageModelDropdown: document.getElementById('aiImageModelDropdown'),
+  aiImageModelDropdownBtn: document.getElementById('aiImageModelDropdownBtn'),
+  aiImageModelTriggerLabel: document.getElementById('aiImageModelTriggerLabel'),
+  aiImageModelMenu: document.getElementById('aiImageModelMenu'),
   aiImageGenBtn: document.getElementById('aiImageGenBtn'),
   aiImageError: document.getElementById('aiImageError'),
   aiArtGallery: document.getElementById('aiArtGallery'),
@@ -3080,10 +3104,13 @@ window.addEventListener('keydown', (e) => {
     }
   }
 
-  // Escape cancels drag, closes modals, or clears diff inspector
+  // Escape cancels drag, closes dropdowns/modals, or clears diff inspector
   if (e.key === 'Escape') {
     if (drag.pending || drag.active) {
       stopDrag(false);
+      return;
+    }
+    if (closeAllAiDropdowns()) {
       return;
     }
     el.quickSwitcherModal.classList.add('hidden');
@@ -3105,8 +3132,89 @@ window.addEventListener('keydown', (e) => {
 // ============================================================================
 // Real Multi-Turn Streaming AI Chat & Nano Banana Art Drawer
 // ============================================================================
+const AI_SVG = {
+  sparkle:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"></path></svg>',
+  zap:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>',
+  cpu:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"></rect><rect x="9" y="9" width="6" height="6"></rect><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"></path></svg>',
+  layers:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="12 2 2 7 12 12 22 7 12 2"></polygon><polyline points="2 17 12 22 22 17"></polyline><polyline points="2 12 12 17 22 12"></polyline></svg>',
+  fileText:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>',
+  slash:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"></line></svg>',
+  filePlus:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="12" y1="18" x2="12" y2="12"></line><line x1="9" y1="15" x2="15" y2="15"></line></svg>',
+  copy:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>',
+  check:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>',
+  refresh:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="1 4 1 10 7 10"></polyline><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path></svg>',
+  alert:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line></svg>',
+  code:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="16 18 22 12 16 6"></polyline><polyline points="8 6 2 12 8 18"></polyline></svg>',
+  compass:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"></polygon></svg>',
+  search:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>'
+};
+
+const AI_TEXT_MODEL_META = {
+  'gemini-3.5-flash-lite': { label: '3.5 Flash-Lite', short: '3.5 Lite', icon: AI_SVG.zap, tone: 'amber' },
+  'gemini-3.1-flash-lite': {
+    label: '3.1 Flash-Lite',
+    short: '3.1 Lite',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"></path><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"></path></svg>',
+    tone: 'amber'
+  },
+  'gemini-helium': { label: 'Gemini Helium', short: 'Helium', icon: AI_SVG.sparkle, tone: '' },
+  'gemini-4-neon': { label: 'Gemini 4 Neon', short: '4 Neon', icon: AI_SVG.cpu, tone: 'sky' }
+};
+
+const AI_IMAGE_MODEL_META = {
+  'gemini-nano-banana-2.1': { label: 'Nano Banana 2.1' },
+  'gemini-3.1-flash-lite-image': { label: 'Nano Banana 2 Lite' },
+  'gemini-nano-banana-3': { label: 'Nano Banana 3 · Paid' }
+};
+
 function getSessionAiKey() {
   return sessionStorage.getItem(SESSION_AI_KEY) || '';
+}
+
+function loadAiPrefs() {
+  try {
+    const raw = localStorage.getItem(AI_PREFS_STORAGE_KEY);
+    if (!raw) return;
+    const p = JSON.parse(raw);
+    if (p.textModel && AI_TEXT_MODEL_META[p.textModel]) state.aiTextModel = p.textModel;
+    if (p.imageModel && AI_IMAGE_MODEL_META[p.imageModel]) state.aiImageModel = p.imageModel;
+    if (['all', 'note', 'none'].includes(p.contextScope)) state.aiContextScope = p.contextScope;
+    if (typeof p.includePrompts === 'boolean') state.aiIncludePrompts = p.includePrompts;
+    if (typeof p.includeUnsaved === 'boolean') state.aiIncludeUnsaved = p.includeUnsaved;
+  } catch {
+    // ignore
+  }
+}
+
+function saveAiPrefs() {
+  try {
+    localStorage.setItem(
+      AI_PREFS_STORAGE_KEY,
+      JSON.stringify({
+        textModel: state.aiTextModel,
+        imageModel: state.aiImageModel,
+        contextScope: state.aiContextScope,
+        includePrompts: state.aiIncludePrompts,
+        includeUnsaved: state.aiIncludeUnsaved
+      })
+    );
+  } catch {
+    // ignore
+  }
 }
 
 function loadAiChatHistory() {
@@ -3116,6 +3224,8 @@ function loadAiChatHistory() {
     const parsed = JSON.parse(raw);
     if (Array.isArray(parsed.messages)) state.aiMessages = parsed.messages.slice(-40);
     if (typeof parsed.interactionId === 'string') state.aiInteractionId = parsed.interactionId;
+    if (Number.isFinite(parsed.contextVaultVersion)) state.aiContextVaultVersion = parsed.contextVaultVersion;
+    if (typeof parsed.contextKey === 'string') state.aiContextKey = parsed.contextKey;
   } catch {
     // ignore
   }
@@ -3127,7 +3237,9 @@ function saveAiChatHistory() {
       AI_CHAT_STORAGE_KEY,
       JSON.stringify({
         messages: state.aiMessages.slice(-40),
-        interactionId: state.aiInteractionId
+        interactionId: state.aiInteractionId,
+        contextVaultVersion: state.aiContextVaultVersion,
+        contextKey: state.aiContextKey
       })
     );
   } catch {
@@ -3135,16 +3247,144 @@ function saveAiChatHistory() {
   }
 }
 
-function updateAiContextBadge() {
-  if (!el.aiContextNoteName) return;
+function closeAllAiDropdowns(exceptDropdown = null) {
+  let closedAny = false;
+  [
+    [el.aiModelDropdown, el.aiModelDropdownBtn, el.aiModelMenu],
+    [el.aiContextDropdown, el.aiContextDropdownBtn, el.aiContextMenu],
+    [el.aiImageModelDropdown, el.aiImageModelDropdownBtn, el.aiImageModelMenu]
+  ].forEach(([wrap, btn, menu]) => {
+    if (!wrap || wrap === exceptDropdown) return;
+    if (wrap.classList.contains('open')) {
+      wrap.classList.remove('open');
+      menu?.classList.add('hidden');
+      btn?.setAttribute('aria-expanded', 'false');
+      closedAny = true;
+    }
+  });
+  return closedAny;
+}
+
+function toggleAiDropdown(wrap, btn, menu) {
+  const willOpen = !wrap.classList.contains('open');
+  closeAllAiDropdowns(willOpen ? wrap : null);
+  wrap.classList.toggle('open', willOpen);
+  menu.classList.toggle('hidden', !willOpen);
+  btn.setAttribute('aria-expanded', willOpen ? 'true' : 'false');
+}
+
+function syncAiModelUi() {
+  const meta = AI_TEXT_MODEL_META[state.aiTextModel] || AI_TEXT_MODEL_META['gemini-helium'];
+  el.aiModelTriggerLabel.textContent = meta.label;
+  el.aiModelTriggerIcon.innerHTML = meta.icon;
+  el.aiModelTriggerIcon.className = `ai-dd-icon${meta.tone ? ` ${meta.tone}` : ''}`;
+
+  el.aiModelMenu.querySelectorAll('[data-text-model]').forEach((btn) => {
+    const isSel = btn.dataset.textModel === state.aiTextModel;
+    btn.classList.toggle('active', isSel);
+    btn.setAttribute('aria-selected', isSel ? 'true' : 'false');
+  });
+}
+
+function syncAiImageModelUi() {
+  const meta = AI_IMAGE_MODEL_META[state.aiImageModel] || AI_IMAGE_MODEL_META['gemini-nano-banana-2.1'];
+  el.aiImageModelTriggerLabel.textContent = meta.label;
+  el.aiImageModelMenu.querySelectorAll('[data-image-model]').forEach((btn) => {
+    const isSel = btn.dataset.imageModel === state.aiImageModel;
+    btn.classList.toggle('active', isSel);
+    btn.setAttribute('aria-selected', isSel ? 'true' : 'false');
+  });
+}
+
+function getContextSummaryInfo() {
   const note = getActiveNote();
-  el.aiContextNoteName.textContent = note?.title || 'нет заметки';
+  const includedNotes = state.notes.filter((n) => {
+    if (!state.aiIncludePrompts && (n.folder === 'Промпты' || String(n.folder || '').startsWith('Промпты/'))) {
+      return false;
+    }
+    return true;
+  });
+
+  if (state.aiContextScope === 'all') {
+    const chars = includedNotes.reduce((sum, n) => sum + (n.content?.length || 0), 0);
+    return {
+      count: includedNotes.length,
+      kb: Math.max(1, Math.round(chars / 1024)),
+      badge: `Весь сайт · ${includedNotes.length} зам.`,
+      noteTitle: note?.title || 'нет заметки'
+    };
+  }
+  if (state.aiContextScope === 'note') {
+    const chars = note?.content?.length || 0;
+    return {
+      count: note ? 1 : 0,
+      kb: Math.max(1, Math.round(chars / 1024)),
+      badge: note ? `Заметка: ${note.title}` : 'Нет заметки',
+      noteTitle: note?.title || 'нет заметки'
+    };
+  }
+  return {
+    count: 0,
+    kb: 0,
+    badge: 'Без контекста',
+    noteTitle: note?.title || 'нет заметки'
+  };
+}
+
+function updateAiContextBadge() {
+  if (!el.aiContextDropdownBtn) return;
+  const info = getContextSummaryInfo();
+
+  el.aiContextNoteName.textContent = info.noteTitle;
+  el.aiIncludePromptsCheck.checked = state.aiIncludePrompts;
+  el.aiIncludeUnsavedCheck.checked = state.aiIncludeUnsaved;
+
+  el.aiContextDropdownBtn.classList.remove('scope-all', 'scope-note', 'scope-none');
+  el.aiContextDropdownBtn.classList.add(`scope-${state.aiContextScope}`);
+
+  if (state.aiContextScope === 'all') {
+    el.aiContextTriggerIcon.innerHTML = AI_SVG.layers;
+    el.aiContextTriggerLabel.textContent = 'Весь сайт';
+    el.aiContextCountBadge.textContent = `${info.count} зам.`;
+    el.aiContextCountBadge.classList.remove('hidden');
+    el.aiContextStats.textContent = `${info.count} зам. · ~${info.kb} КБ`;
+  } else if (state.aiContextScope === 'note') {
+    el.aiContextTriggerIcon.innerHTML = AI_SVG.fileText;
+    el.aiContextTriggerLabel.textContent = info.noteTitle;
+    el.aiContextCountBadge.textContent = '1 зам.';
+    el.aiContextCountBadge.classList.remove('hidden');
+    el.aiContextStats.textContent = `1 зам. · ~${info.kb} КБ`;
+  } else {
+    el.aiContextTriggerIcon.innerHTML = AI_SVG.slash;
+    el.aiContextTriggerLabel.textContent = 'Без контекста';
+    el.aiContextCountBadge.classList.add('hidden');
+    el.aiContextStats.textContent = 'отключён';
+  }
+
+  el.aiContextMenu.querySelectorAll('[data-context-scope]').forEach((btn) => {
+    const active = btn.dataset.contextScope === state.aiContextScope;
+    btn.classList.toggle('active', active);
+  });
+
+  el.aiContextOptionsGroup.classList.toggle('disabled', state.aiContextScope === 'none');
+  const promptsRow = el.aiIncludePromptsCheck.closest('.ai-check-row');
+  if (promptsRow) {
+    promptsRow.style.opacity = state.aiContextScope === 'all' ? '1' : '0.45';
+    promptsRow.style.pointerEvents = state.aiContextScope === 'all' ? '' : 'none';
+  }
+
+  if (state.aiMessages.length === 0 && el.aiChatMessages) {
+    renderAiChatMessages(false);
+  }
 }
 
 function setAiTab(tab) {
   state.aiTab = tab;
+  closeAllAiDropdowns();
   document.querySelectorAll('.ai-tab').forEach((btn) => {
-    btn.classList.toggle('active', btn.dataset.aiTab === tab);
+    const active = btn.dataset.aiTab === tab;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-selected', active ? 'true' : 'false');
   });
   el.aiTabChat.classList.toggle('hidden', tab !== 'chat');
   el.aiTabImage.classList.toggle('hidden', tab !== 'image');
@@ -3152,15 +3392,36 @@ function setAiTab(tab) {
 
 function renderAiChatMessages(scrollToBottom = true) {
   if (!state.aiMessages.length) {
+    const info = getContextSummaryInfo();
+    const scopeLine =
+      state.aiContextScope === 'all'
+        ? `Подключена вся база сайта: ${info.count} заметок`
+        : state.aiContextScope === 'note'
+          ? `Открытая заметка: «${info.noteTitle}»`
+          : 'Режим свободного диалога (без заметок)';
+
     el.aiChatMessages.innerHTML = `
       <div class="ai-empty-state">
+        <div class="ai-empty-badge">${state.aiContextScope === 'all' ? AI_SVG.layers : state.aiContextScope === 'note' ? AI_SVG.fileText : AI_SVG.sparkle}<span>${escapeHtml(scopeLine)}</span></div>
         <p class="ai-empty-title">Чем помочь по Spirebound?</p>
-        <p class="ai-empty-sub">Я вижу открытую заметку и помню весь наш диалог. Любой ответ можно в 1 клик вставить в заметку.</p>
+        <p class="ai-empty-sub">Gemini видит все заметки и свежие правки команды на сайте, помнит весь диалог и умеет вставлять ответы в заметку одним кликом.</p>
         <div class="ai-chips">
-          <button type="button" class="ai-chip" data-ai-preset="Придумай 4 новых игровых режима для Spirebound (помимо базового штурма Шпиля): Порча, ТД, Рейд мировых боссов и ещё один оригинальный">Придумай режимы игры</button>
-          <button type="button" class="ai-chip" data-ai-preset="Разбери текущую заметку, предложи улучшения и новые идеи в стиле Spirebound">Улучшить текущую заметку</button>
-          <button type="button" class="ai-chip" data-ai-preset="Придумай 5 синергирующих реликвий под 4-слойную систему Spirebound">5 реликвий-синергий</button>
-          <button type="button" class="ai-chip" data-ai-preset="Напиши чистую архитектуру и модульный Luau-скрипт для Roblox по этой заметке">Luau-код для Roblox</button>
+          <button type="button" class="ai-chip" data-ai-preset="Изучи все заметки проекта Spirebound и придумай 4 новых игровых режима (Порча — очистка окрестностей Шпиля, ТД, Рейд мировых боссов и ещё один оригинальный), увязав их с Приютом и классами">
+            ${AI_SVG.compass}
+            <span>Придумать режимы игры</span>
+          </button>
+          <button type="button" class="ai-chip" data-ai-preset="Проанализируй все заметки сайта Spirebound и найди слабые места, пробелы в механиках или идеи, которые стоит связать между собой">
+            ${AI_SVG.search}
+            <span>Разбор всей базы сайта</span>
+          </button>
+          <button type="button" class="ai-chip" data-ai-preset="Опираясь на классы, подклассы и 4-слойную систему реликвий на сайте, придумай 5 ярких синергий и фласок">
+            ${AI_SVG.sparkle}
+            <span>5 синергий и фласок</span>
+          </button>
+          <button type="button" class="ai-chip" data-ai-preset="Спроектируй модульную архитектуру и рабочий пример кода Luau для Roblox по текущей открытой заметке с учётом остальных систем сайта">
+            ${AI_SVG.code}
+            <span>Архитектура Luau для Roblox</span>
+          </button>
         </div>
       </div>
     `;
@@ -3185,11 +3446,22 @@ function renderAiChatMessages(scrollToBottom = true) {
         `;
       }
 
+      const modelMeta = AI_TEXT_MODEL_META[m.model];
+      const modelChip = modelMeta ? `<span class="chat-head-chip">${escapeHtml(modelMeta.short)}</span>` : '';
+      const ctxChip = m.contextLabel ? `<span class="chat-head-chip">${escapeHtml(m.contextLabel)}</span>` : '';
+
       if (m.error) {
         return `
           <div class="chat-msg assistant" data-msg-idx="${idx}">
-            <div class="chat-msg-head"><span>✦ Gemini</span><span>${timeStr}</span></div>
-            <div class="chat-bubble error">${escapeHtml(m.error)}</div>
+            <div class="chat-msg-head">
+              <span class="chat-head-brand">${AI_SVG.sparkle}<span>Gemini</span></span>
+              ${modelChip}
+              <span>${timeStr}</span>
+            </div>
+            <div class="chat-bubble error">${AI_SVG.alert}<span>${escapeHtml(m.error)}</span></div>
+            <div class="chat-msg-actions">
+              <button type="button" class="chat-act-btn" data-retry-msg="${idx}">${AI_SVG.refresh}<span>Повторить</span></button>
+            </div>
           </div>
         `;
       }
@@ -3201,15 +3473,17 @@ function renderAiChatMessages(scrollToBottom = true) {
       const actionsHtml =
         !m.streaming && m.text
           ? `<div class="chat-msg-actions">
-              <button type="button" class="chat-act-btn primary" data-insert-msg="${idx}">+ В заметку</button>
-              <button type="button" class="chat-act-btn" data-copy-msg="${idx}">Копировать</button>
+              <button type="button" class="chat-act-btn primary" data-insert-msg="${idx}">${AI_SVG.filePlus}<span>В заметку</span></button>
+              <button type="button" class="chat-act-btn" data-copy-msg="${idx}">${AI_SVG.copy}<span>Копировать</span></button>
             </div>`
           : '';
 
       return `
         <div class="chat-msg assistant" data-msg-idx="${idx}">
           <div class="chat-msg-head">
-            <span>✦ Gemini${m.model ? ` (${escapeHtml(m.model.replace('gemini-', ''))})` : ''}</span>
+            <span class="chat-head-brand">${AI_SVG.sparkle}<span>Gemini</span></span>
+            ${modelChip}
+            ${ctxChip}
             <span>${timeStr}</span>
           </div>
           <div class="chat-bubble md-preview">${bodyHtml}</div>
@@ -3248,6 +3522,8 @@ function renderAiArtGallery() {
 
 async function openAiModal({ tab = 'chat', imagePrompt = '', autoGenerate = false } = {}) {
   setAiTab(tab);
+  syncAiModelUi();
+  syncAiImageModelUi();
   updateAiContextBadge();
   renderAiChatMessages(true);
   renderAiArtGallery();
@@ -3285,6 +3561,7 @@ async function sendAiChatMessage(overridePrompt = '') {
   const prompt = (overridePrompt || el.aiChatInput.value).trim();
   if (!prompt) return;
 
+  closeAllAiDropdowns();
   el.aiChatInput.value = '';
   el.aiChatInput.style.height = 'auto';
 
@@ -3292,6 +3569,7 @@ async function sendAiChatMessage(overridePrompt = '') {
     .filter((m) => !m.error && m.text)
     .map((m) => ({ role: m.role, text: m.text }));
 
+  const ctxInfo = getContextSummaryInfo();
   const userMsg = {
     role: 'user',
     author: state.user?.name || 'Вы',
@@ -3300,9 +3578,10 @@ async function sendAiChatMessage(overridePrompt = '') {
   };
   const assistantMsg = {
     role: 'assistant',
-    model: el.aiTextModelSelect.value,
+    model: state.aiTextModel,
+    contextLabel: ctxInfo.badge,
     text: '',
-    status: 'Подключение к Gemini...',
+    status: state.aiContextScope === 'all' ? 'Читаю все заметки сайта...' : 'Подключение к Gemini...',
     streaming: true,
     ts: Date.now()
   };
@@ -3325,16 +3604,22 @@ async function sendAiChatMessage(overridePrompt = '') {
     });
   };
 
+  let receivedDone = false;
   try {
     await api.aiChatStream(
       {
         prompt,
-        model: el.aiTextModelSelect.value,
+        model: state.aiTextModel,
         previousInteractionId: state.aiInteractionId,
         history: priorHistory,
+        contextScope: state.aiContextScope,
+        includePrompts: state.aiIncludePrompts,
+        includeUnsaved: state.aiIncludeUnsaved,
+        contextVaultVersion: state.aiContextVaultVersion,
+        contextKey: state.aiContextKey,
+        noteId: note?.id || '',
         noteTitle: note?.title || '',
-        noteContent: note?.content || '',
-        includeNoteContext: el.aiIncludeNoteCheck.checked
+        noteContent: note?.content || ''
       },
       {
         sessionKey: getSessionAiKey(),
@@ -3349,14 +3634,26 @@ async function sendAiChatMessage(overridePrompt = '') {
           } else if (ev.type === 'error') {
             assistantMsg.error = ev.error || 'Ошибка ответа Gemini';
           } else if (ev.type === 'done') {
+            receivedDone = true;
             if (ev.interactionId) state.aiInteractionId = ev.interactionId;
+            if (Number.isFinite(ev.contextVaultVersion)) {
+              state.aiContextVaultVersion = ev.contextVaultVersion;
+            }
+            if (typeof ev.contextKey === 'string') {
+              state.aiContextKey = ev.contextKey;
+            }
+            if (ev.contextScope === 'all' && ev.contextNotesCount > 0) {
+              assistantMsg.contextLabel = `Весь сайт · ${ev.contextNotesCount} зам.`;
+            }
           }
         }
       }
     );
 
     if (!assistantMsg.text && !assistantMsg.error) {
-      assistantMsg.error = 'Пустой ответ от модели. Попробуйте отправить ещё раз.';
+      assistantMsg.error = receivedDone
+        ? 'Пустой ответ от модели. Нажмите «Повторить» или переключите модель.'
+        : 'Сервер Vercel не дождался ответа от тяжёлой модели (лимит времени). Выберите быструю «3.5 Flash-Lite» вверху или нажмите «Повторить».';
     }
   } catch (err) {
     if (err.name === 'AbortError') {
@@ -3377,16 +3674,17 @@ async function sendAiChatMessage(overridePrompt = '') {
 async function runAiImageGeneration() {
   const prompt = el.aiImagePromptInput.value.trim();
   if (!prompt) return;
+  closeAllAiDropdowns();
   el.aiImageError.classList.add('hidden');
   el.aiImageGenBtn.disabled = true;
-  el.aiImageGenBtn.textContent = 'Генерация...';
+  el.aiImageGenBtn.querySelector('span').textContent = 'Генерация...';
 
   try {
     const res = await api.aiGenerate(
       {
         mode: 'image',
         prompt,
-        model: el.aiImageModelSelect.value,
+        model: state.aiImageModel,
         aspectRatio: state.aiAspectRatio
       },
       getSessionAiKey()
@@ -3404,33 +3702,106 @@ async function runAiImageGeneration() {
     el.aiImageError.classList.remove('hidden');
   } finally {
     el.aiImageGenBtn.disabled = false;
-    el.aiImageGenBtn.textContent = '✦ Создать';
+    el.aiImageGenBtn.querySelector('span').textContent = 'Создать';
   }
 }
 
+loadAiPrefs();
 loadAiChatHistory();
+syncAiModelUi();
+syncAiImageModelUi();
+
+// Custom Dropdown Triggers & Option Handlers
+el.aiModelDropdownBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  toggleAiDropdown(el.aiModelDropdown, el.aiModelDropdownBtn, el.aiModelMenu);
+});
+
+el.aiModelMenu.addEventListener('click', (e) => {
+  const opt = e.target.closest('[data-text-model]');
+  if (!opt) return;
+  const nextModel = opt.dataset.textModel;
+  if (nextModel && nextModel !== state.aiTextModel) {
+    state.aiTextModel = nextModel;
+    state.aiInteractionId = null; // cleanly transfer full history on model change
+    saveAiPrefs();
+    syncAiModelUi();
+  }
+  closeAllAiDropdowns();
+});
+
+el.aiContextDropdownBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  updateAiContextBadge();
+  toggleAiDropdown(el.aiContextDropdown, el.aiContextDropdownBtn, el.aiContextMenu);
+});
+
+el.aiContextMenu.addEventListener('click', (e) => {
+  e.stopPropagation();
+  const opt = e.target.closest('[data-context-scope]');
+  if (opt) {
+    state.aiContextScope = opt.dataset.contextScope;
+    saveAiPrefs();
+    updateAiContextBadge();
+    closeAllAiDropdowns();
+  }
+});
+
+el.aiIncludePromptsCheck.addEventListener('change', () => {
+  state.aiIncludePrompts = el.aiIncludePromptsCheck.checked;
+  saveAiPrefs();
+  updateAiContextBadge();
+});
+
+el.aiIncludeUnsavedCheck.addEventListener('change', () => {
+  state.aiIncludeUnsaved = el.aiIncludeUnsavedCheck.checked;
+  saveAiPrefs();
+  updateAiContextBadge();
+});
+
+el.aiImageModelDropdownBtn.addEventListener('click', (e) => {
+  e.stopPropagation();
+  toggleAiDropdown(el.aiImageModelDropdown, el.aiImageModelDropdownBtn, el.aiImageModelMenu);
+});
+
+el.aiImageModelMenu.addEventListener('click', (e) => {
+  const opt = e.target.closest('[data-image-model]');
+  if (!opt) return;
+  state.aiImageModel = opt.dataset.imageModel;
+  saveAiPrefs();
+  syncAiImageModelUi();
+  closeAllAiDropdowns();
+});
+
+document.addEventListener('click', (e) => {
+  if (!e.target.closest('.ai-dropdown')) {
+    closeAllAiDropdowns();
+  }
+});
 
 el.aiStudioBtn.addEventListener('click', () => {
   if (!el.aiDrawer.classList.contains('hidden')) {
+    closeAllAiDropdowns();
     el.aiDrawer.classList.add('hidden');
   } else {
     openAiModal({ tab: 'chat' });
   }
 });
-el.closeAiDrawerBtn.addEventListener('click', () => el.aiDrawer.classList.add('hidden'));
+el.closeAiDrawerBtn.addEventListener('click', () => {
+  closeAllAiDropdowns();
+  el.aiDrawer.classList.add('hidden');
+});
 el.aiWideToggleBtn.addEventListener('click', () => el.aiDrawer.classList.toggle('wide'));
 el.aiNewChatBtn.addEventListener('click', () => {
   if (state.aiAbortController) state.aiAbortController.abort();
   state.aiMessages = [];
   state.aiInteractionId = null;
+  state.aiContextVaultVersion = null;
+  state.aiContextKey = '';
   saveAiChatHistory();
   renderAiChatMessages(true);
   el.aiChatInput.focus();
   showToast('Начат новый диалог');
-});
-el.aiTextModelSelect.addEventListener('change', () => {
-  // Reset server interaction chain when switching models so history transfers cleanly
-  state.aiInteractionId = null;
 });
 
 document.querySelectorAll('.ai-tab').forEach((btn) => {
@@ -3469,11 +3840,24 @@ el.aiChatInput.addEventListener('keydown', (e) => {
   }
 });
 
-// Delegated clicks inside Chat Messages (starter chips, + В заметку, Копировать, [[wikilinks]])
+// Delegated clicks inside Chat Messages (starter chips, + В заметку, Копировать, Повторить, [[wikilinks]])
 el.aiChatMessages.addEventListener('click', (e) => {
   const chip = e.target.closest('[data-ai-preset]');
   if (chip) {
     sendAiChatMessage(chip.dataset.aiPreset);
+    return;
+  }
+
+  const retryBtn = e.target.closest('[data-retry-msg]');
+  if (retryBtn) {
+    const idx = Number(retryBtn.dataset.retryMsg);
+    const prevUser = state.aiMessages[idx - 1];
+    if (prevUser?.role === 'user' && prevUser.text) {
+      const retryPrompt = prevUser.text;
+      state.aiMessages.splice(idx - 1, 2);
+      renderAiChatMessages(true);
+      sendAiChatMessage(retryPrompt);
+    }
     return;
   }
 
@@ -3488,7 +3872,17 @@ el.aiChatMessages.addEventListener('click', (e) => {
   if (copyBtn) {
     const msg = state.aiMessages[Number(copyBtn.dataset.copyMsg)];
     if (msg?.text) {
-      navigator.clipboard?.writeText(msg.text).then(() => showToast('Ответ скопирован')).catch(() => {});
+      navigator.clipboard
+        ?.writeText(msg.text)
+        .then(() => {
+          copyBtn.classList.add('copied');
+          copyBtn.innerHTML = `${AI_SVG.check}<span>Скопировано</span>`;
+          setTimeout(() => {
+            copyBtn.classList.remove('copied');
+            copyBtn.innerHTML = `${AI_SVG.copy}<span>Копировать</span>`;
+          }, 1500);
+        })
+        .catch(() => {});
     }
     return;
   }
