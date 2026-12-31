@@ -1,10 +1,8 @@
 import { readJsonBody, requireAuth, sendJson } from './_lib/auth.js';
 import {
-  getActivityList,
+  fastSyncSnapshot,
   getStorageMode,
-  getVaultData,
-  getVaultMeta,
-  updatePresence
+  getVaultData
 } from './_lib/store.js';
 
 export default async function handler(req, res) {
@@ -21,19 +19,14 @@ export default async function handler(req, res) {
     const clientEpoch = Number(body.clientEpoch ?? 1);
     const storageMode = getStorageMode();
 
-    const [onlineUsers, meta, activity] = await Promise.all([
-      updatePresence(session, {
-        noteId: body.noteId ?? null,
-        noteTitle: body.noteTitle ?? '',
-        isTyping: Boolean(body.isTyping),
-        cursorLine: Number(body.cursorLine ?? 1)
-      }),
-      getVaultMeta(),
-      getActivityList()
-    ]);
+    // Single fast Redis pipeline roundtrip for presence + version + activity!
+    const { onlineUsers, meta, activity } = await fastSyncSnapshot(session, {
+      noteId: body.noteId ?? null,
+      noteTitle: body.noteTitle ?? '',
+      isTyping: Boolean(body.isTyping),
+      cursorLine: Number(body.cursorLine ?? 1)
+    });
 
-    // CRITICAL: Only push server notes to client if server is STRICTLY NEWER!
-    // Never revert a client with a stale cold-instance seed snapshot!
     const serverIsNewer =
       meta.resetEpoch > clientEpoch ||
       (meta.resetEpoch === clientEpoch && meta.version > clientVersion);

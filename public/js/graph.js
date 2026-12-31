@@ -177,12 +177,15 @@ export class KnowledgeGraph {
     const w = canvas.width / dpr;
     const h = canvas.height / dpr;
 
+    const isMini = canvas === this.miniCanvas;
+    const effectiveZoom = isMini ? this.camera.zoom * 0.54 : this.camera.zoom;
+
     ctx.save();
     ctx.scale(dpr, dpr);
     ctx.clearRect(0, 0, w, h);
 
     ctx.translate(w / 2 + this.camera.x, h / 2 + this.camera.y);
-    ctx.scale(this.camera.zoom, this.camera.zoom);
+    ctx.scale(effectiveZoom, effectiveZoom);
 
     const byKey = new Map(this.nodes.map((n) => [n.key, n]));
     const connected = new Set();
@@ -256,9 +259,10 @@ export class KnowledgeGraph {
 
   getCoords(canvas, clientX, clientY) {
     const rect = canvas.getBoundingClientRect();
+    const effectiveZoom = canvas === this.miniCanvas ? this.camera.zoom * 0.54 : this.camera.zoom;
     return {
-      x: (clientX - rect.left - rect.width / 2 - this.camera.x) / this.camera.zoom,
-      y: (clientY - rect.top - rect.height / 2 - this.camera.y) / this.camera.zoom
+      x: (clientX - rect.left - rect.width / 2 - this.camera.x) / effectiveZoom,
+      y: (clientY - rect.top - rect.height / 2 - this.camera.y) / effectiveZoom
     };
   }
 

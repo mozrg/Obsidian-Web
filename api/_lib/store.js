@@ -175,7 +175,11 @@ function getAdditivePromptNotes() {
   return buildSeedNotes().filter((n) => n.folder === 'Промпты');
 }
 
+let redisBootstrapDone = false;
+
 async function ensureRedisSeeded() {
+  if (redisBootstrapDone) return;
+
   const [seeded, promptsMigrated] = await redisPipeline([
     ['GET', REDIS_SEEDED_KEY],
     ['GET', REDIS_PROMPTS_MIGRATION_KEY]
@@ -194,6 +198,7 @@ async function ensureRedisSeeded() {
       ['SET', REDIS_SEEDED_KEY, '1'],
       ['SET', REDIS_PROMPTS_MIGRATION_KEY, '1']
     ]);
+    redisBootstrapDone = true;
     return;
   }
 
@@ -233,6 +238,8 @@ async function ensureRedisSeeded() {
       await redisCommand(['SET', REDIS_PROMPTS_MIGRATION_KEY, '1']);
     }
   }
+
+  redisBootstrapDone = true;
 }
 
 function parseRedisHash(rawArr) {
@@ -328,6 +335,94 @@ function saveLocalStore(store) {
 // ============================================================================
 // Unified Store API (Atomic Per-Note Operations)
 // ============================================================================
+/**
+ * Single-roundtrip fast sync: updates presence AND reads online users,
+ * vault version/epoch, and activity feed in ONE Redis pipeline!
+ */
+export async function fastSyncSnapshot(session, presencePatch = {}) {
+  const now = Date.now();
+  const record = {
+    uid: session.uid,
+    name: session.name,
+    color: session.color,
+    noteId: presencePatch.noteId ?? null,
+    noteTitle: typeof presencePatch.noteTitle === 'string' ? presencePatch.noteTitle.slice(0, 120) : '',
+    isTyping: Boolean(presencePatch.isTyping),
+    cursorLine: Number.isFinite(presencePatch.cursorLine)
+      ? Math.max(1, Math.floor(presencePatch.cursorLine))
+      : 1,
+    lastSeen: now
+  };
+
+  if (getRedisConfig()) {
+    await ensureRedisSeeded();
+    const [, rawPresence, ver, epoch, rawActivity] = await redisPipeline([
+      ['HSET', REDIS_PRESENCE_KEY, session.uid, JSON.stringify(record)],
+      ['HGETALL', REDIS_PRESENCE_KEY],
+      ['GET', REDIS_VERSION_KEY],
+      ['GET', REDIS_EPOCH_KEY],
+      ['GET', REDIS_ACTIVITY_KEY]
+    ]);
+
+    const active = [];
+    const staleUids = [];
+    if (Array.isArray(rawPresence)) {
+      for (let i = 0; i < rawPresence.length; i += 2) {
+        const uid = rawPresence[i];
+        try {
+          const parsed = JSON.parse(rawPresence[i + 1]);
+          if (now - parsed.lastSeen <= PRESENCE_TTL_MS) active.push(parsed);
+          else staleUids.push(uid);
+        } catch {
+          staleUids.push(uid);
+        }
+      }
+    }
+    if (staleUids.length > 0) {
+      redisCommand(['HDEL', REDIS_PRESENCE_KEY, ...staleUids]).catch(() => {});
+    }
+    active.sort((a, b) => b.lastSeen - a.lastSeen);
+
+    let activity = [];
+    if (rawActivity) {
+      try {
+        const parsedAct = JSON.parse(rawActivity);
+        if (Array.isArray(parsedAct)) activity = parsedAct;
+      } catch {
+        // ignore
+      }
+    }
+
+    return {
+      onlineUsers: active,
+      meta: {
+        version: Number(ver || 1),
+        resetEpoch: Number(epoch || 1)
+      },
+      activity
+    };
+  }
+
+  const store = loadLocalStore();
+  store.presence[session.uid] = record;
+  const active = [];
+  for (const [uid, rec] of Object.entries(store.presence)) {
+    if (now - rec.lastSeen <= PRESENCE_TTL_MS) active.push(rec);
+    else delete store.presence[uid];
+  }
+  saveLocalStore(store);
+  active.sort((a, b) => b.lastSeen - a.lastSeen);
+
+  return {
+    onlineUsers: active,
+    meta: {
+      version: store.version || 1,
+      resetEpoch: store.resetEpoch || 1
+    },
+    activity: store.activity || []
+  };
+}
+
 export async function getVaultMeta() {
   if (getRedisConfig()) {
     await ensureRedisSeeded();
@@ -457,7 +552,10 @@ export async function createNoteInStore(session, { title: rawTitle, folder: rawF
   return { note, version, resetEpoch, activity };
 }
 
-export async function updateNoteInStore(session, { id, title, folder, content, actionType }) {
+export async function updateNoteInStore(
+  session,
+  { id, title, folder, content, actionType, logActivity = true, diffBaseContent = null, diffBaseTitle = null }
+) {
   if (!id) throw Object.assign(new Error('Не указан id заметки'), { status: 400 });
 
   let existing = null;
@@ -499,7 +597,10 @@ export async function updateNoteInStore(session, { id, title, folder, content, a
       ? folder.trim().replace(/^\/+|\/+$/g, '').slice(0, 120)
       : existing.folder || '';
   const nextContent = typeof content === 'string' ? content : existing.content;
-  const titleChanged = nextTitle !== existing.title;
+  const baseTitle = typeof diffBaseTitle === 'string' ? diffBaseTitle : existing.title;
+  const baseContent = typeof diffBaseContent === 'string' ? diffBaseContent : existing.content;
+  const titleChanged = nextTitle !== baseTitle;
+  const contentChanged = nextContent !== baseContent;
 
   const updated = {
     ...existing,
@@ -516,7 +617,6 @@ export async function updateNoteInStore(session, { id, title, folder, content, a
   let resetEpoch;
 
   if (getRedisConfig()) {
-    // Atomic single-note write: concurrent edits on other notes are NEVER overwritten!
     const [, newVer, epoch] = await redisPipeline([
       ['HSET', REDIS_NOTES_HASH, updated.id, JSON.stringify(updated)],
       ['INCR', REDIS_VERSION_KEY],
@@ -535,30 +635,37 @@ export async function updateNoteInStore(session, { id, title, folder, content, a
     resetEpoch = store.resetEpoch || 1;
   }
 
-  const logAction =
-    actionType === 'toggled_task'
-      ? 'toggled_task'
-      : titleChanged && nextContent === existing.content
-        ? 'renamed'
-        : 'edited';
+  // Only record into the Activity Feed when explicitly committed (e.g. "Готово", checkbox, drag, delete),
+  // NEVER on silent mid-typing autosaves!
+  let activity;
+  if (logActivity && (contentChanged || titleChanged)) {
+    const logAction =
+      actionType === 'toggled_task'
+        ? 'toggled_task'
+        : titleChanged && !contentChanged
+          ? 'renamed'
+          : 'edited';
 
-  let change = computeEditDiff(existing.content, nextContent);
-  if (!change && titleChanged) {
-    change = {
-      line: 1,
-      endLine: 1,
-      heading: nextTitle,
-      added: [nextTitle],
-      removed: [existing.title]
-    };
+    let change = computeEditDiff(baseContent, nextContent);
+    if (!change && titleChanged) {
+      change = {
+        line: 1,
+        endLine: 1,
+        heading: nextTitle,
+        added: [nextTitle],
+        removed: [baseTitle]
+      };
+    }
+
+    activity = await recordActivity(session, logAction, {
+      noteId: updated.id,
+      noteTitle: updated.title,
+      detail: titleChanged ? `← ${baseTitle}` : '',
+      change
+    });
+  } else {
+    activity = await getActivityList();
   }
-
-  const activity = await recordActivity(session, logAction, {
-    noteId: updated.id,
-    noteTitle: updated.title,
-    detail: titleChanged ? `← ${existing.title}` : '',
-    change
-  });
 
   return { note: updated, version, resetEpoch, activity };
 }

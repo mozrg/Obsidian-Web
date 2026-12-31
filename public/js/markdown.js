@@ -115,21 +115,18 @@ export function extractHeadings(content) {
 }
 
 export function renderInline(text, noteTitleSet) {
-  let html = escapeHtml(text);
-
+  // 1. Protect inline code spans first so `[[example]]` inside code stays literal
   const codeTokens = [];
-  html = html.replace(/`([^`]+)`/g, (_, code) => {
+  let pre = String(text || '').replace(/`([^`]+)`/g, (_, code) => {
     const idx = codeTokens.length;
-    codeTokens.push(`<code class="inline-code">${code}</code>`);
+    codeTokens.push(`<code class="inline-code">${escapeHtml(code)}</code>`);
     return `\u0000CODE${idx}\u0000`;
   });
 
-  html = html.replace(
-    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
-    '<a class="ext-link" href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
-  );
-
-  html = html.replace(/\[\[([^\[\]]+)\]\]/g, (_, rawInner) => {
+  // 2. Protect wikilinks BEFORE HTML escaping so "&" (e.g. "Relics & Synergies")
+  // matches noteTitleSet accurately and never double-escapes to "&amp;".
+  const wikilinkTokens = [];
+  pre = pre.replace(/\[\[([^\[\]]+)\]\]/g, (_, rawInner) => {
     const parts = rawInner.split(/\\?\|/);
     const targetAndHash = parts[0].trim();
     const display = (parts[1] || targetAndHash).trim();
@@ -137,8 +134,19 @@ export function renderInline(text, noteTitleSet) {
     const cleanTarget = targetTitle.trim();
     const exists = noteTitleSet.has(cleanTarget.toLowerCase());
     const cls = exists ? 'wikilink' : 'wikilink unresolved';
-    return `<a href="#" class="${cls}" data-wikilink="${escapeHtml(cleanTarget)}">${escapeHtml(display)}</a>`;
+    const idx = wikilinkTokens.length;
+    wikilinkTokens.push(
+      `<a href="#" class="${cls}" data-wikilink="${escapeHtml(cleanTarget)}">${escapeHtml(display)}</a>`
+    );
+    return `\u0000WIKI${idx}\u0000`;
   });
+
+  let html = escapeHtml(pre);
+
+  html = html.replace(
+    /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+    '<a class="ext-link" href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
+  );
 
   html = html.replace(/==([^=]+)==/g, '<mark>$1</mark>');
   html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
@@ -150,6 +158,7 @@ export function renderInline(text, noteTitleSet) {
     return `${space}<span class="tag-pill" data-tag="${escapeHtml(tag.toLowerCase())}">${tag}</span>`;
   });
 
+  html = html.replace(/\u0000WIKI(\d+)\u0000/g, (_, idx) => wikilinkTokens[Number(idx)]);
   html = html.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeTokens[Number(idx)]);
   return html;
 }
@@ -767,7 +776,17 @@ export function renderBlockHtml(block, noteTitleSet) {
     if (block.type === 'mermaid' || lang === 'mermaid') {
       return `<div class="mermaid-block"><div class="mermaid">${escapeHtml(bodyLines.join('\n'))}</div></div>`;
     }
-    return `<pre><code class="lang-${escapeHtml(lang || 'text')}">${escapeHtml(bodyLines.join('\n'))}</code></pre>`;
+    const codeText = bodyLines.join('\n');
+    const isPromptBlock = lang === 'text' && codeText.length >= 60;
+    const promptActions = isPromptBlock
+      ? `<div class="code-quick-bar">
+          <button type="button" class="code-quick-btn" data-copy-code="1" title="Скопировать промпт">Копировать</button>
+          <button type="button" class="code-quick-btn ai" data-ai-image-prompt="1" title="Сгенерировать арт через Google AI Studio">✦ Сгенерировать арт</button>
+        </div>`
+      : `<div class="code-quick-bar">
+          <button type="button" class="code-quick-btn" data-copy-code="1" title="Скопировать код">Копировать</button>
+        </div>`;
+    return `<div class="code-wrap">${promptActions}<pre><code class="lang-${escapeHtml(lang || 'text')}">${escapeHtml(codeText)}</code></pre></div>`;
   }
 
   if (block.type === 'table') {

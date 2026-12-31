@@ -57,10 +57,19 @@ export const api = {
       body: JSON.stringify({ title, folder, content })
     });
   },
-  updateNote({ id, title, folder, content, actionType }) {
+  updateNote({ id, title, folder, content, actionType, logActivity = true, diffBaseContent = null, diffBaseTitle = null }) {
     return requestJson('/api/notes', {
       method: 'PUT',
-      body: JSON.stringify({ id, title, folder, content, actionType })
+      body: JSON.stringify({
+        id,
+        title,
+        folder,
+        content,
+        actionType,
+        logActivity,
+        diffBaseContent,
+        diffBaseTitle
+      })
     });
   },
   deleteNote(id) {
@@ -73,6 +82,17 @@ export const api = {
     return requestJson('/api/sync', {
       method: 'POST',
       body: JSON.stringify({ clientVersion, clientEpoch, noteId, noteTitle, isTyping, cursorLine })
+    });
+  },
+  aiStatus() {
+    return requestJson('/api/ai', { method: 'GET' });
+  },
+  aiGenerate(payload, sessionKey = '') {
+    const headers = sessionKey ? { 'X-Gemini-Key': sessionKey } : {};
+    return requestJson('/api/ai', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload)
     });
   }
 };

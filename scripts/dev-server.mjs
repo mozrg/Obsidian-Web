@@ -7,6 +7,7 @@ import authHandler from '../api/auth.js';
 import vaultHandler from '../api/vault.js';
 import notesHandler from '../api/notes.js';
 import syncHandler from '../api/sync.js';
+import aiHandler from '../api/ai.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -30,7 +31,8 @@ const API_ROUTES = {
   '/api/auth': authHandler,
   '/api/vault': vaultHandler,
   '/api/notes': notesHandler,
-  '/api/sync': syncHandler
+  '/api/sync': syncHandler,
+  '/api/ai': aiHandler
 };
 
 const server = http.createServer(async (req, res) => {

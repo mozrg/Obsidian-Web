@@ -23,8 +23,10 @@ import { KnowledgeGraph } from './graph.js';
 const PREF_NAME_KEY = 'spirebound_user_name';
 const PREF_COLOR_KEY = 'spirebound_user_color';
 const VAULT_CACHE_KEY = 'spirebound_vault_cache_v3';
-const SYNC_INTERVAL_MS = 1800;
-const SAVE_DEBOUNCE_MS = 650;
+const SESSION_AI_KEY = 'spirebound_session_gemini_key';
+const SYNC_ACTIVE_MS = 650;
+const SYNC_IDLE_MS = 2400;
+const SAVE_DEBOUNCE_MS = 180;
 
 const state = {
   user: null,
@@ -46,22 +48,31 @@ const state = {
   flatBlocks: [],
   editingBlockPath: null,
   editingBlockInitialRaw: null,
+  editSessionBaseContent: null,
+  editSessionBaseTitle: null,
   activeInlineTextarea: null,
   highlightedBlockPath: null,
   suppressClickUntil: 0,
   inspectedActivity: null,
   historyByNote: new Map(),
   lastHistoryPushTs: 0,
+  lastUserActiveTs: Date.now(),
   isTyping: false,
   typingTimer: null,
   dirtyNoteId: null,
+  pendingLogActivity: false,
   saveInFlight: 0,
   opSeq: 0,
   lastMutationSeq: 0,
   saveTimer: null,
   syncTimer: null,
   inFlightSync: false,
-  switcherIndex: 0
+  switcherIndex: 0,
+  aiConfigured: false,
+  aiTab: 'chat',
+  aiAspectRatio: '1:1',
+  aiLastText: '',
+  aiLastImageUrl: ''
 };
 
 let graph = null;
@@ -132,6 +143,7 @@ const el = {
   undoBtn: document.getElementById('undoBtn'),
   redoBtn: document.getElementById('redoBtn'),
   insertTableBtn: document.getElementById('insertTableBtn'),
+  aiStudioBtn: document.getElementById('aiStudioBtn'),
   shortcutsBtn: document.getElementById('shortcutsBtn'),
   quickSwitcherBtn: document.getElementById('quickSwitcherBtn'),
 
@@ -195,6 +207,29 @@ const el = {
 
   shortcutsModal: document.getElementById('shortcutsModal'),
   closeShortcutsBtn: document.getElementById('closeShortcutsBtn'),
+
+  aiModal: document.getElementById('aiModal'),
+  closeAiModalBtn: document.getElementById('closeAiModalBtn'),
+  aiKeyBanner: document.getElementById('aiKeyBanner'),
+  aiSessionKeyInput: document.getElementById('aiSessionKeyInput'),
+  saveSessionKeyBtn: document.getElementById('saveSessionKeyBtn'),
+  aiTabChat: document.getElementById('aiTabChat'),
+  aiTabImage: document.getElementById('aiTabImage'),
+  aiChatInput: document.getElementById('aiChatInput'),
+  aiIncludeNoteCheck: document.getElementById('aiIncludeNoteCheck'),
+  aiChatSendBtn: document.getElementById('aiChatSendBtn'),
+  aiChatError: document.getElementById('aiChatError'),
+  aiChatResultBox: document.getElementById('aiChatResultBox'),
+  aiChatOutput: document.getElementById('aiChatOutput'),
+  aiCopyTextBtn: document.getElementById('aiCopyTextBtn'),
+  aiInsertNoteBtn: document.getElementById('aiInsertNoteBtn'),
+  aiImagePromptInput: document.getElementById('aiImagePromptInput'),
+  aiImageModelSelect: document.getElementById('aiImageModelSelect'),
+  aiImageGenBtn: document.getElementById('aiImageGenBtn'),
+  aiImageError: document.getElementById('aiImageError'),
+  aiImageResultBox: document.getElementById('aiImageResultBox'),
+  aiGeneratedImg: document.getElementById('aiGeneratedImg'),
+  aiDownloadImgBtn: document.getElementById('aiDownloadImgBtn'),
 
   toast: document.getElementById('toast')
 };
@@ -310,7 +345,12 @@ function applyHistorySnapshot(note, targetSnap, label) {
 
   renderAll(false);
   updateUndoRedoButtons();
-  scheduleSave('edited');
+  state.dirtyNoteId = note.id;
+  flushPendingSave('edited', {
+    logActivity: true,
+    diffBaseContent: prevContent,
+    diffBaseTitle: note.title
+  });
   showToast(label);
 
   if (state.viewMode === 'live') {
@@ -595,13 +635,22 @@ async function enterWorkspace() {
 }
 
 function startSyncLoop() {
-  clearInterval(state.syncTimer);
+  clearTimeout(state.syncTimer);
   runSyncNow();
-  state.syncTimer = setInterval(runSyncNow, SYNC_INTERVAL_MS);
+}
+
+function scheduleNextSyncTick() {
+  clearTimeout(state.syncTimer);
+  if (!state.user || document.hidden) return;
+  const hasPeers = (state.onlineUsers || []).length > 1;
+  const recentlyActive = Date.now() - state.lastUserActiveTs < 30_000;
+  const delay = hasPeers || recentlyActive || state.isTyping ? SYNC_ACTIVE_MS : SYNC_IDLE_MS;
+  state.syncTimer = setTimeout(runSyncNow, delay);
 }
 
 async function runSyncNow() {
   if (!state.user || state.inFlightSync) return;
+  clearTimeout(state.syncTimer);
   state.inFlightSync = true;
   const seqAtStart = state.opSeq;
   try {
@@ -620,7 +669,6 @@ async function runSyncNow() {
     state.storageMode = res.storageMode || state.storageMode;
     renderStorageModeBadge();
 
-    // If a cold Vercel Lambda (no Redis yet) is behind our local vault, hydrate it instead of reverting!
     if (res.needsHydration && state.notes.length > 0 && state.saveInFlight === 0) {
       await api
         .hydrateVault({
@@ -630,7 +678,6 @@ async function runSyncNow() {
         })
         .catch(() => {});
     } else if (res.changed && Array.isArray(res.notes)) {
-      // Discard stale poll responses that raced with a newer local save/create/delete
       if (state.saveInFlight === 0 && seqAtStart >= state.lastMutationSeq) {
         applyRemoteNotes(res.notes, Number(res.version || 0), Number(res.resetEpoch || 1));
       }
@@ -643,7 +690,7 @@ async function runSyncNow() {
     graph?.sync(state.notes, getActiveNote(), state.onlineUsers);
   } catch (err) {
     if (err.status === 401) {
-      clearInterval(state.syncTimer);
+      clearTimeout(state.syncTimer);
       el.appShell.classList.add('hidden');
       el.authGate.classList.remove('hidden');
       showToast('Сессия истекла, введите код доступа снова');
@@ -652,6 +699,7 @@ async function runSyncNow() {
     }
   } finally {
     state.inFlightSync = false;
+    scheduleNextSyncTick();
   }
 }
 
@@ -730,32 +778,49 @@ function selectNote(id, { preserveInspector = false } = {}) {
   runSyncNow();
 }
 
-function scheduleSave(actionType = 'edited') {
+function scheduleSave(actionType = 'edited', { logActivity = false } = {}) {
   const note = getActiveNote();
   if (!note) return;
   state.dirtyNoteId = note.id;
+  if (logActivity) state.pendingLogActivity = true;
+  state.lastUserActiveTs = Date.now();
   state.lastMutationSeq = ++state.opSeq;
   persistLocalCache();
   setSyncState('syncing', 'Сохранение...');
   clearTimeout(state.saveTimer);
-  state.saveTimer = setTimeout(() => flushPendingSave(actionType), SAVE_DEBOUNCE_MS);
+  state.saveTimer = setTimeout(
+    () => flushPendingSave(actionType, { logActivity: state.pendingLogActivity }),
+    SAVE_DEBOUNCE_MS
+  );
 }
 
-async function flushPendingSave(actionType = 'edited') {
+async function flushPendingSave(
+  actionType = 'edited',
+  { logActivity = false, diffBaseContent = null, diffBaseTitle = null } = {}
+) {
   clearTimeout(state.saveTimer);
-  const noteId = state.dirtyNoteId;
+  const noteId = state.dirtyNoteId || (logActivity ? state.activeNoteId : null);
   if (!noteId) return;
   const note = state.notes.find((n) => n.id === noteId);
   if (!note) {
     state.dirtyNoteId = null;
+    state.pendingLogActivity = false;
     return;
   }
 
-  // Snapshot exact fields being sent so typing during network flight is NEVER overwritten!
+  const shouldLog = Boolean(logActivity || state.pendingLogActivity);
+  state.pendingLogActivity = false;
+
+  const baseContent =
+    diffBaseContent !== null ? diffBaseContent : state.editSessionBaseContent;
+  const baseTitle =
+    diffBaseTitle !== null ? diffBaseTitle : state.editSessionBaseTitle;
+
   const sentTitle = note.title;
   const sentFolder = note.folder;
   const sentContent = note.content;
   state.saveInFlight++;
+  state.lastUserActiveTs = Date.now();
   state.lastMutationSeq = ++state.opSeq;
 
   try {
@@ -764,8 +829,16 @@ async function flushPendingSave(actionType = 'edited') {
       title: sentTitle,
       folder: sentFolder,
       content: sentContent,
-      actionType
+      actionType,
+      logActivity: shouldLog,
+      diffBaseContent: shouldLog ? baseContent : null,
+      diffBaseTitle: shouldLog ? baseTitle : null
     });
+
+    if (shouldLog) {
+      state.editSessionBaseContent = null;
+      state.editSessionBaseTitle = null;
+    }
 
     const userTypedMore =
       note.content !== sentContent ||
@@ -781,9 +854,8 @@ async function flushPendingSave(actionType = 'edited') {
       Object.assign(note, res.note);
       setSyncState('ok', 'Синхронизировано');
     } else {
-      // Keep newer local text and update metadata revision
       note.revision = res.note.revision;
-      scheduleSave('edited');
+      scheduleSave('edited', { logActivity: false });
     }
 
     persistLocalCache();
@@ -1083,6 +1155,8 @@ function startEditingBlock(blockPath, cursorAtEnd = true) {
   pushUndoSnapshot(note, true);
   state.editingBlockPath = blockPath;
   state.editingBlockInitialRaw = block.raw;
+  state.editSessionBaseContent = note.content;
+  state.editSessionBaseTitle = note.title;
   renderLiveDocument(false);
 
   const ta = state.activeInlineTextarea;
@@ -1100,24 +1174,42 @@ function commitActiveBlockIfNeeded(rerender = true) {
   const note = getActiveNote();
   const block = getNodeByPath(state.blockTree, state.editingBlockPath);
   const ta = state.activeInlineTextarea;
+  const baseContent = state.editSessionBaseContent;
+  const baseTitle = state.editSessionBaseTitle;
 
-  if (note && block && ta && (ta.value !== block.raw || ta.value.trim() === '')) {
-    note.content = replaceBlockInContent(note.content, block, ta.value, { removeIfEmpty: true });
-    note.updatedAt = Date.now();
-    note.updatedBy = state.user?.name || '';
-    el.markdownEditor.value = note.content;
-    scheduleSave('edited');
-  } else if (note) {
-    const hist = getNoteHistory(note.id);
-    if (hist.undo.length > 0 && snapshotsEqual(hist.undo[hist.undo.length - 1], makeSnapshot(note))) {
-      hist.undo.pop();
+  let changedInSession = false;
+  if (note && block && ta) {
+    if (ta.value !== block.raw || ta.value.trim() === '') {
+      note.content = replaceBlockInContent(note.content, block, ta.value, { removeIfEmpty: true });
+      note.updatedAt = Date.now();
+      note.updatedBy = state.user?.name || '';
+      el.markdownEditor.value = note.content;
     }
+    changedInSession = baseContent !== null && note.content !== baseContent;
   }
 
   state.editingBlockPath = null;
   state.editingBlockInitialRaw = null;
   state.activeInlineTextarea = null;
   state.isTyping = false;
+
+  if (note && changedInSession) {
+    // Immediately save & log ONE single clean Activity Feed entry when user clicks "Готово" / finishes!
+    state.dirtyNoteId = note.id;
+    flushPendingSave('edited', {
+      logActivity: true,
+      diffBaseContent: baseContent,
+      diffBaseTitle: baseTitle
+    });
+  } else if (note) {
+    state.editSessionBaseContent = null;
+    state.editSessionBaseTitle = null;
+    const hist = getNoteHistory(note.id);
+    if (hist.undo.length > 0 && snapshotsEqual(hist.undo[hist.undo.length - 1], makeSnapshot(note))) {
+      hist.undo.pop();
+    }
+  }
+
   updateUndoRedoButtons();
 
   if (rerender) {
@@ -1130,6 +1222,8 @@ function commitActiveBlockIfNeeded(rerender = true) {
 function applyBlockMutation(nextContent, toastMsg, highlightPath = null) {
   const note = getActiveNote();
   if (!note || nextContent === null || nextContent === undefined) return;
+  const prevContent = note.content;
+  const prevTitle = note.title;
   state.editingBlockPath = null;
   state.editingBlockInitialRaw = null;
   state.activeInlineTextarea = null;
@@ -1141,7 +1235,12 @@ function applyBlockMutation(nextContent, toastMsg, highlightPath = null) {
   el.markdownEditor.value = note.content;
 
   renderAll(false);
-  scheduleSave('edited');
+  state.dirtyNoteId = note.id;
+  flushPendingSave('edited', {
+    logActivity: true,
+    diffBaseContent: prevContent,
+    diffBaseTitle: prevTitle
+  });
   if (toastMsg) showToast(toastMsg);
 }
 
@@ -1168,6 +1267,8 @@ function handleAddChildInside(targetPath) {
   commitActiveBlockIfNeeded(false);
   const note = getActiveNote();
   if (!note || !targetPath) return;
+  const prevContent = note.content;
+  const prevTitle = note.title;
   pushUndoSnapshot(note, true);
   const res = addChildBlockInside(note.content, targetPath, 'Новый вложенный блок');
   if (!res) {
@@ -1183,6 +1284,8 @@ function handleAddChildInside(targetPath) {
   state.flatBlocks = flattenBlockTree(state.blockTree);
   state.editingBlockPath = res.newChildPath;
   state.editingBlockInitialRaw = 'Новый вложенный блок';
+  state.editSessionBaseContent = prevContent;
+  state.editSessionBaseTitle = prevTitle;
   renderAll(false);
 
   const ta = state.activeInlineTextarea;
@@ -1191,7 +1294,7 @@ function handleAddChildInside(targetPath) {
     ta.select();
     ta.scrollIntoView({ block: 'nearest' });
   }
-  scheduleSave('edited');
+  scheduleSave('edited', { logActivity: false });
 }
 
 function handleUnnestBlock(childPath) {
@@ -1236,6 +1339,8 @@ function appendNewBlockAndEdit(initialText = '') {
   const note = getActiveNote();
   if (!note) return;
 
+  const prevContent = note.content;
+  const prevTitle = note.title;
   pushUndoSnapshot(note, true);
   const trimmedEnd = (note.content || '').replace(/\s+$/, '');
   const placeholder = initialText || 'Новый абзац';
@@ -1248,6 +1353,8 @@ function appendNewBlockAndEdit(initialText = '') {
   const lastPath = String(state.blockTree.length - 1);
   state.editingBlockPath = lastPath;
   state.editingBlockInitialRaw = placeholder;
+  state.editSessionBaseContent = prevContent;
+  state.editSessionBaseTitle = prevTitle;
   renderLiveDocument(false);
 
   const ta = state.activeInlineTextarea;
@@ -1257,7 +1364,7 @@ function appendNewBlockAndEdit(initialText = '') {
     else ta.setSelectionRange(ta.value.length, ta.value.length);
     ta.scrollIntoView({ block: 'nearest' });
   }
-  scheduleSave('edited');
+  scheduleSave('edited', { logActivity: false });
 }
 
 function wireInlineTextarea(ta, blockPath) {
@@ -1295,7 +1402,8 @@ function wireInlineTextarea(ta, blockPath) {
 
     renderStatusBar();
     renderTags();
-    scheduleSave('edited');
+    // Silent 180ms live save while typing (Activity Feed updates ONLY on "Готово"!)
+    scheduleSave('edited', { logActivity: false });
   });
 
   ta.addEventListener('keydown', (e) => {
@@ -1317,7 +1425,6 @@ function wireInlineTextarea(ta, blockPath) {
     if (e.key === 'Escape' || (e.key === 'Enter' && mod)) {
       e.preventDefault();
       commitActiveBlockIfNeeded(true);
-      flushPendingSave('edited');
       return;
     }
 
@@ -2027,7 +2134,25 @@ function renderPresenceAndActivity() {
       .join('');
   }
 
-  const feed = state.activity || [];
+  const rawFeed = state.activity || [];
+  // Visually collapse consecutive duplicate entries (e.g. older autosave repeats)
+  const feed = [];
+  for (const item of rawFeed) {
+    const prev = feed[feed.length - 1];
+    const sameRepeat =
+      prev &&
+      prev.uid === item.uid &&
+      prev.action === item.action &&
+      prev.noteId === item.noteId &&
+      (prev.change?.line || 0) === (item.change?.line || 0) &&
+      (prev.change?.added?.[0] || '') === (item.change?.added?.[0] || '');
+    if (sameRepeat) {
+      prev._count = (prev._count || 1) + 1;
+    } else {
+      feed.push({ ...item, _count: 1 });
+    }
+  }
+
   if (feed.length === 0) {
     el.activityFeed.innerHTML = '<div class="empty-muted">Пока нет событий</div>';
   } else {
@@ -2041,6 +2166,8 @@ function renderPresenceAndActivity() {
         const detailHtml = item.detail
           ? ` <span style="color:var(--text-muted)">${escapeHtml(item.detail)}</span>`
           : '';
+        const repeatHtml =
+          item._count > 1 ? `<span class="activity-repeat-pill">×${item._count}</span>` : '';
         const ch = item.change;
         const whereParts = [];
         if (ch?.line) whereParts.push(`стр. ${ch.line}`);
@@ -2060,7 +2187,7 @@ function renderPresenceAndActivity() {
         return `
           <div class="activity-item ${selected ? 'selected' : ''}" data-activity-id="${escapeHtml(item.id)}" role="button" tabindex="0">
             <span class="presence-dot" style="background:${escapeHtml(item.color || '#a855f7')};margin-right:6px"></span>
-            <span class="activity-actor">${escapeHtml(item.name)}</span> ${actionToRussian(item.action)}${targetHtml}${detailHtml}
+            <span class="activity-actor">${escapeHtml(item.name)}</span> ${actionToRussian(item.action)}${targetHtml}${detailHtml}${repeatHtml}
             ${whereHtml}
             ${snippetHtml}
             <div class="activity-foot">
@@ -2171,6 +2298,10 @@ function insertLinePrefix(prefix) {
 function onSourceEditorInput() {
   const note = getActiveNote();
   if (!note) return;
+  if (state.editSessionBaseContent === null) {
+    state.editSessionBaseContent = note.content;
+    state.editSessionBaseTitle = note.title;
+  }
   pushUndoSnapshot(note, false);
   note.content = el.markdownEditor.value;
   note.updatedAt = Date.now();
@@ -2186,12 +2317,13 @@ function onSourceEditorInput() {
   renderStatusBar();
   renderTags();
   graph?.sync(state.notes, note, state.onlineUsers);
-  scheduleSave('edited');
+  scheduleSave('edited', { logActivity: false });
 }
 
 function toggleCheckbox(lineIndex) {
   const note = getActiveNote();
   if (!note) return;
+  const prevContent = note.content;
   pushUndoSnapshot(note, true);
   const lines = note.content.replace(/\r\n/g, '\n').split('\n');
   if (lines[lineIndex] === undefined) return;
@@ -2205,7 +2337,12 @@ function toggleCheckbox(lineIndex) {
   el.markdownEditor.value = note.content;
   renderActiveModeContent(false);
   renderStatusBar();
-  scheduleSave('toggled_task');
+  state.dirtyNoteId = note.id;
+  flushPendingSave('toggled_task', {
+    logActivity: true,
+    diffBaseContent: prevContent,
+    diffBaseTitle: note.title
+  });
 }
 
 // Modals
@@ -2343,7 +2480,22 @@ el.liveBlocksContainer.addEventListener('click', (e) => {
   if (finishBtn) {
     e.stopPropagation();
     commitActiveBlockIfNeeded(true);
-    flushPendingSave('edited');
+    return;
+  }
+
+  const copyCodeBtn = e.target.closest('[data-copy-code]');
+  if (copyCodeBtn) {
+    e.stopPropagation();
+    const codeText = copyCodeBtn.closest('.code-wrap')?.querySelector('code')?.textContent || '';
+    navigator.clipboard?.writeText(codeText).then(() => showToast('Скопировано в буфер')).catch(() => {});
+    return;
+  }
+
+  const aiImgBtn = e.target.closest('[data-ai-image-prompt]');
+  if (aiImgBtn) {
+    e.stopPropagation();
+    const promptText = aiImgBtn.closest('.code-wrap')?.querySelector('code')?.textContent || '';
+    openAiModal({ tab: 'image', imagePrompt: promptText, autoGenerate: true });
     return;
   }
 
@@ -2427,7 +2579,6 @@ el.liveDocPane.addEventListener('mousedown', (e) => {
   if (e.target.closest('#appendBlockArea')) return;
   if (!e.target.closest('.live-block')) {
     commitActiveBlockIfNeeded(true);
-    flushPendingSave('edited');
   }
 });
 
@@ -2445,6 +2596,20 @@ el.readPreview.addEventListener('change', (e) => {
   }
 });
 el.readPreview.addEventListener('click', (e) => {
+  const copyCodeBtn = e.target.closest('[data-copy-code]');
+  if (copyCodeBtn) {
+    e.stopPropagation();
+    const codeText = copyCodeBtn.closest('.code-wrap')?.querySelector('code')?.textContent || '';
+    navigator.clipboard?.writeText(codeText).then(() => showToast('Скопировано в буфер')).catch(() => {});
+    return;
+  }
+  const aiImgBtn = e.target.closest('[data-ai-image-prompt]');
+  if (aiImgBtn) {
+    e.stopPropagation();
+    const promptText = aiImgBtn.closest('.code-wrap')?.querySelector('code')?.textContent || '';
+    openAiModal({ tab: 'image', imagePrompt: promptText, autoGenerate: true });
+    return;
+  }
   const wl = e.target.closest('[data-wikilink]');
   if (wl) {
     e.preventDefault();
@@ -2457,6 +2622,11 @@ el.readPreview.addEventListener('click', (e) => {
 
 // Full Markdown source editor
 el.markdownEditor.addEventListener('input', onSourceEditorInput);
+el.markdownEditor.addEventListener('blur', () => {
+  if (state.editSessionBaseContent !== null) {
+    flushPendingSave('edited', { logActivity: true });
+  }
+});
 el.markdownEditor.addEventListener('keydown', (e) => {
   if (e.key === 'Tab') {
     e.preventDefault();
@@ -2469,13 +2639,22 @@ el.markdownEditor.addEventListener('keydown', (e) => {
 el.noteTitleInput.addEventListener('input', () => {
   const note = getActiveNote();
   if (!note) return;
+  if (state.editSessionBaseTitle === null) {
+    state.editSessionBaseTitle = note.title;
+    state.editSessionBaseContent = note.content;
+  }
   pushUndoSnapshot(note, false);
   note.title = el.noteTitleInput.value;
   note.updatedAt = Date.now();
   renderFolderTree();
   renderSideMetadata();
   graph?.sync(state.notes, note, state.onlineUsers);
-  scheduleSave('renamed');
+  scheduleSave('renamed', { logActivity: false });
+});
+el.noteTitleInput.addEventListener('blur', () => {
+  if (state.editSessionBaseTitle !== null) {
+    flushPendingSave('renamed', { logActivity: true });
+  }
 });
 
 el.noteFolderInput.addEventListener('input', () => {
@@ -2485,7 +2664,10 @@ el.noteFolderInput.addEventListener('input', () => {
   note.folder = el.noteFolderInput.value.trim().replace(/^\/+|\/+$/g, '');
   note.updatedAt = Date.now();
   renderFolderTree();
-  scheduleSave('edited');
+  scheduleSave('edited', { logActivity: false });
+});
+el.noteFolderInput.addEventListener('blur', () => {
+  if (state.dirtyNoteId) flushPendingSave('edited', { logActivity: true });
 });
 
 el.searchInput.addEventListener('input', () => {
@@ -2786,12 +2968,22 @@ window.addEventListener('keydown', (e) => {
     }
   }
 
-  // Save now: Ctrl+S
+  // Save now: Ctrl+S (commits immediately + logs 1 clean Activity entry!)
   if (mod && code === 'KeyS') {
     e.preventDefault();
-    commitActiveBlockIfNeeded(true);
-    flushPendingSave('edited');
+    if (state.editingBlockPath !== null) {
+      commitActiveBlockIfNeeded(true);
+    } else {
+      flushPendingSave('edited', { logActivity: true });
+    }
     showToast('Сохранено');
+    return;
+  }
+
+  // Open Google AI Studio: Ctrl+J
+  if (mod && !e.shiftKey && code === 'KeyJ') {
+    e.preventDefault();
+    openAiModal({ tab: 'chat' });
     return;
   }
 
@@ -2890,6 +3082,7 @@ window.addEventListener('keydown', (e) => {
     el.newNoteModal.classList.add('hidden');
     el.storageInfoModal.classList.add('hidden');
     el.shortcutsModal.classList.add('hidden');
+    el.aiModal.classList.add('hidden');
     closeConfirm();
     if (state.inspectedActivity && !isInNoteEditor) {
       state.inspectedActivity = null;
@@ -2898,6 +3091,183 @@ window.addEventListener('keydown', (e) => {
       renderLiveDocument(false);
       renderPresenceAndActivity();
     }
+  }
+});
+
+// ============================================================================
+// Google AI Studio Integration (Chat + Nano Banana Image Generator)
+// ============================================================================
+function getSessionAiKey() {
+  return sessionStorage.getItem(SESSION_AI_KEY) || '';
+}
+
+function setAiTab(tab) {
+  state.aiTab = tab;
+  document.querySelectorAll('.ai-tab').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.aiTab === tab);
+  });
+  el.aiTabChat.classList.toggle('hidden', tab !== 'chat');
+  el.aiTabImage.classList.toggle('hidden', tab !== 'image');
+}
+
+async function openAiModal({ tab = 'chat', imagePrompt = '', autoGenerate = false } = {}) {
+  setAiTab(tab);
+  el.aiModal.classList.remove('hidden');
+
+  if (imagePrompt) {
+    el.aiImagePromptInput.value = imagePrompt.trim();
+  }
+
+  try {
+    const status = await api.aiStatus();
+    state.aiConfigured = Boolean(status.configured);
+    const hasKey = state.aiConfigured || Boolean(getSessionAiKey());
+    el.aiKeyBanner.classList.toggle('hidden', hasKey);
+    if (autoGenerate && hasKey && imagePrompt) {
+      runAiImageGeneration();
+    }
+  } catch {
+    el.aiKeyBanner.classList.remove('hidden');
+  }
+
+  if (tab === 'chat') el.aiChatInput.focus();
+  else if (!autoGenerate) el.aiImagePromptInput.focus();
+}
+
+async function runAiChat() {
+  const prompt = el.aiChatInput.value.trim();
+  if (!prompt) return;
+  el.aiChatError.classList.add('hidden');
+  el.aiChatSendBtn.disabled = true;
+  el.aiChatSendBtn.textContent = 'Думает...';
+
+  const note = getActiveNote();
+  try {
+    const res = await api.aiGenerate(
+      {
+        mode: 'chat',
+        prompt,
+        noteTitle: note?.title || '',
+        noteContent: note?.content || '',
+        includeNoteContext: el.aiIncludeNoteCheck.checked
+      },
+      getSessionAiKey()
+    );
+    state.aiLastText = res.text || '';
+    el.aiChatOutput.innerHTML = renderMarkdown(state.aiLastText, state.notes);
+    el.aiChatResultBox.classList.remove('hidden');
+  } catch (err) {
+    el.aiChatError.textContent = err.message || 'Ошибка AI';
+    el.aiChatError.classList.remove('hidden');
+  } finally {
+    el.aiChatSendBtn.disabled = false;
+    el.aiChatSendBtn.textContent = 'Отправить';
+  }
+}
+
+async function runAiImageGeneration() {
+  const prompt = el.aiImagePromptInput.value.trim();
+  if (!prompt) return;
+  el.aiImageError.classList.add('hidden');
+  el.aiImageGenBtn.disabled = true;
+  el.aiImageGenBtn.textContent = 'Генерация...';
+
+  try {
+    const res = await api.aiGenerate(
+      {
+        mode: 'image',
+        prompt,
+        model: el.aiImageModelSelect.value,
+        aspectRatio: state.aiAspectRatio
+      },
+      getSessionAiKey()
+    );
+    state.aiLastImageUrl = res.imageDataUrl;
+    el.aiGeneratedImg.src = res.imageDataUrl;
+    el.aiImageResultBox.classList.remove('hidden');
+  } catch (err) {
+    el.aiImageError.textContent = err.message || 'Ошибка генерации изображения';
+    el.aiImageError.classList.remove('hidden');
+  } finally {
+    el.aiImageGenBtn.disabled = false;
+    el.aiImageGenBtn.textContent = '✦ Сгенерировать';
+  }
+}
+
+el.aiStudioBtn.addEventListener('click', () => openAiModal({ tab: 'chat' }));
+el.closeAiModalBtn.addEventListener('click', () => el.aiModal.classList.add('hidden'));
+el.aiModal.addEventListener('click', (e) => {
+  if (e.target === el.aiModal) el.aiModal.classList.add('hidden');
+});
+document.querySelectorAll('.ai-tab').forEach((btn) => {
+  btn.addEventListener('click', () => setAiTab(btn.dataset.aiTab));
+});
+document.querySelectorAll('.ai-chip').forEach((chip) => {
+  chip.addEventListener('click', () => {
+    el.aiChatInput.value = chip.dataset.aiPreset;
+    el.aiChatInput.focus();
+  });
+});
+document.querySelectorAll('.ai-ratio-btn').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    state.aiAspectRatio = btn.dataset.ratio;
+    document.querySelectorAll('.ai-ratio-btn').forEach((b) =>
+      b.classList.toggle('active', b === btn)
+    );
+  });
+});
+el.saveSessionKeyBtn.addEventListener('click', () => {
+  const k = el.aiSessionKeyInput.value.trim();
+  if (!k) return;
+  sessionStorage.setItem(SESSION_AI_KEY, k);
+  el.aiSessionKeyInput.value = '';
+  el.aiKeyBanner.classList.add('hidden');
+  showToast('Ключ применён для текущей сессии браузера');
+});
+el.aiChatSendBtn.addEventListener('click', runAiChat);
+el.aiChatInput.addEventListener('keydown', (e) => {
+  if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    e.preventDefault();
+    runAiChat();
+  }
+});
+el.aiCopyTextBtn.addEventListener('click', () => {
+  if (!state.aiLastText) return;
+  navigator.clipboard?.writeText(state.aiLastText).then(() => showToast('Ответ скопирован')).catch(() => {});
+});
+el.aiInsertNoteBtn.addEventListener('click', () => {
+  const note = getActiveNote();
+  if (!note || !state.aiLastText) return;
+  const prevContent = note.content;
+  pushUndoSnapshot(note, true);
+  const trimmed = (note.content || '').replace(/\s+$/, '');
+  note.content = trimmed ? `${trimmed}\n\n${state.aiLastText}` : state.aiLastText;
+  note.updatedAt = Date.now();
+  el.markdownEditor.value = note.content;
+  el.aiModal.classList.add('hidden');
+  renderAll(false);
+  state.dirtyNoteId = note.id;
+  flushPendingSave('edited', {
+    logActivity: true,
+    diffBaseContent: prevContent,
+    diffBaseTitle: note.title
+  });
+  showToast('Ответ AI добавлен в заметку');
+});
+el.aiImageGenBtn.addEventListener('click', runAiImageGeneration);
+el.aiDownloadImgBtn.addEventListener('click', () => {
+  if (!state.aiLastImageUrl) return;
+  const a = document.createElement('a');
+  a.href = state.aiLastImageUrl;
+  a.download = `spirebound-art-${Date.now()}.png`;
+  a.click();
+});
+
+// Resume instant sync when user switches back to this browser tab
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden && state.user) {
+    state.lastUserActiveTs = Date.now();
+    runSyncNow();
   }
 });
 

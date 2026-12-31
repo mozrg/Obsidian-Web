@@ -196,7 +196,8 @@
           <button type="button" id="insertTableBtn" class="tb-btn" title="Вставить таблицу">Таблица</button>
           <span class="tb-sep"></span>
           <button type="button" data-wrap-before="[[" data-wrap-after="]]" class="tb-btn tb-wikilink" title="Вики-ссылка (Ctrl+L)">[[Ссылка]]</button>
-          <button type="button" id="shortcutsBtn" class="tb-btn tb-right" title="Горячие клавиши (Ctrl+/)">⌨ Клавиши</button>
+          <button type="button" id="aiStudioBtn" class="tb-btn tb-ai tb-right" title="Google AI Studio — чат и генерация артов (Ctrl+J)">✦ AI Studio</button>
+          <button type="button" id="shortcutsBtn" class="tb-btn" title="Горячие клавиши (Ctrl+/)">⌨ Клавиши</button>
           <button type="button" id="quickSwitcherBtn" class="tb-btn" title="Быстрый переход (Ctrl+K)">⌘ Переход</button>
         </div>
 
@@ -374,6 +375,7 @@
         <div class="shortcut-group">
           <div class="shortcut-group-title">Навигация и вид</div>
           <div class="shortcut-row"><span>Быстрый переход к заметке</span><kbd>Ctrl + K</kbd></div>
+          <div class="shortcut-row"><span>Открыть Google AI Studio</span><kbd>Ctrl + J</kbd></div>
           <div class="shortcut-row"><span>Поиск по хранилищу</span><kbd>Ctrl + Shift + F</kbd></div>
           <div class="shortcut-row"><span>Новая заметка</span><kbd>Alt + N</kbd></div>
           <div class="shortcut-row"><span>Режим (Живой / Исходник / Чтение)</span><kbd>Ctrl + E</kbd></div>
@@ -392,6 +394,83 @@
       </div>
       <div class="modal-actions" style="margin-top:16px">
         <button type="button" id="closeShortcutsBtn" class="btn-primary">Закрыть</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== GOOGLE AI STUDIO MODAL (Ctrl+J) ==================== -->
+  <div id="aiModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Google AI Studio — Чат и генерация артов">
+    <div class="modal-card modal-ai">
+      <div class="ai-modal-head">
+        <div>
+          <h2 class="modal-title" style="margin:0">✦ Google AI Studio</h2>
+          <p class="ai-modal-sub">Gemini для геймдизайна Spirebound и генерация артов Nano Banana</p>
+        </div>
+        <button type="button" id="closeAiModalBtn" class="icon-btn" aria-label="Закрыть">✕</button>
+      </div>
+
+      <div id="aiKeyBanner" class="ai-key-banner hidden">
+        <div><strong>Нужен ключ в Vercel:</strong> добавьте переменную <code>GEMINI_API_KEY</code> в <strong>Vercel → Settings → Environment Variables</strong> и сделайте Redeploy (ключ никогда не хранится в Git).</div>
+        <div class="ai-session-key-row">
+          <input id="aiSessionKeyInput" type="password" placeholder="Или временно вставьте ключ только на эту сессию браузера..." />
+          <button type="button" id="saveSessionKeyBtn" class="btn-secondary">Применить</button>
+        </div>
+      </div>
+
+      <div class="ai-tabs" role="tablist">
+        <button type="button" role="tab" class="ai-tab active" data-ai-tab="chat">Чат по заметке (Gemini Helium)</button>
+        <button type="button" role="tab" class="ai-tab" data-ai-tab="image">Генератор артов (Nano Banana)</button>
+      </div>
+
+      <!-- AI CHAT TAB -->
+      <div id="aiTabChat" class="ai-tab-panel">
+        <div class="ai-chips">
+          <button type="button" class="ai-chip" data-ai-preset="Придумай 5 новых идей для этого раздела в стиле Spirebound">5 идей</button>
+          <button type="button" class="ai-chip" data-ai-preset="Структурируй и улучши текущую заметку в чистом Obsidian Markdown">Улучшить заметку</button>
+          <button type="button" class="ai-chip" data-ai-preset="Набросай модульную архитектуру и пример Luau-кода для Roblox по этой заметке">Luau для Roblox</button>
+          <button type="button" class="ai-chip" data-ai-preset="Придумай 3 уникальных узла древа навыков и квест разблокировки подкласса">Древо навыков</button>
+        </div>
+        <textarea id="aiChatInput" class="ai-textarea" rows="3" placeholder="Спросите Gemini про Spirebound, баланс классов, реликвии или код Roblox..."></textarea>
+        <div class="ai-controls-row">
+          <label class="ai-check-label">
+            <input type="checkbox" id="aiIncludeNoteCheck" checked />
+            <span>Учитывать открытую заметку</span>
+          </label>
+          <button type="button" id="aiChatSendBtn" class="btn-primary">Отправить</button>
+        </div>
+        <div id="aiChatError" class="auth-error hidden"></div>
+        <div id="aiChatResultBox" class="ai-result-box hidden">
+          <div id="aiChatOutput" class="md-preview ai-output-scroll"></div>
+          <div class="ai-result-actions">
+            <button type="button" id="aiCopyTextBtn" class="btn-secondary">Копировать</button>
+            <button type="button" id="aiInsertNoteBtn" class="btn-primary">+ Вставить в заметку</button>
+          </div>
+        </div>
+      </div>
+
+      <!-- AI IMAGE GENERATOR TAB -->
+      <div id="aiTabImage" class="ai-tab-panel hidden">
+        <textarea id="aiImagePromptInput" class="ai-textarea" rows="4" placeholder="Вставьте промпт персонажа из папки «Промпты» или опишите арт..."></textarea>
+        <div class="ai-image-options">
+          <select id="aiImageModelSelect" class="ai-select" aria-label="Модель генерации">
+            <option value="gemini-nano-banana-2.1">Nano Banana 2.1 (Баланс)</option>
+            <option value="gemini-3.1-flash-lite-image">Nano Banana 2 Lite (Быстро)</option>
+            <option value="gemini-nano-banana-3">Nano Banana 3 (Paid, Макс.)</option>
+          </select>
+          <div class="ai-ratios" role="radiogroup" aria-label="Соотношение сторон">
+            <button type="button" class="ai-ratio-btn active" data-ratio="1:1">1:1 Иконка</button>
+            <button type="button" class="ai-ratio-btn" data-ratio="3:4">3:4 Карточка</button>
+            <button type="button" class="ai-ratio-btn" data-ratio="16:9">16:9 Обложка</button>
+          </div>
+          <button type="button" id="aiImageGenBtn" class="btn-primary">✦ Сгенерировать</button>
+        </div>
+        <div id="aiImageError" class="auth-error hidden"></div>
+        <div id="aiImageResultBox" class="ai-image-result hidden">
+          <img id="aiGeneratedImg" class="ai-generated-img" alt="Сгенерированный концепт-арт Spirebound" />
+          <div class="ai-result-actions">
+            <button type="button" id="aiDownloadImgBtn" class="btn-primary">Скачать PNG</button>
+          </div>
+        </div>
       </div>
     </div>
   </div>
