@@ -969,7 +969,7 @@ textarea:focus-visible {
   flex-shrink: 0;
 }
 
-/* ==================== EDITOR & PREVIEW PANES ==================== */
+/* ==================== SINGLE-PANE OBSIDIAN DOCUMENT ==================== */
 .panes-container {
   flex: 1;
   display: flex;
@@ -978,41 +978,221 @@ textarea:focus-visible {
   overflow: hidden;
 }
 
-.editor-pane {
+.single-doc-pane {
   flex: 1;
   min-width: 0;
+  overflow-y: auto;
+  padding: 26px 32px 64px;
+  background: var(--bg-surface);
+}
+
+.doc-canvas {
+  max-width: 78ch;
+  margin: 0 auto;
+}
+
+.source-canvas {
+  max-width: 84ch;
+  margin: 0 auto;
+  min-height: calc(100vh - 180px);
   display: flex;
-  border-right: 1px solid var(--border-subtle);
 }
 
 .markdown-editor {
   flex: 1;
   width: 100%;
-  height: 100%;
-  background: var(--bg-surface);
+  min-height: calc(100vh - 180px);
+  background: transparent;
   color: var(--text-primary);
   font-family: var(--font-mono);
   font-size: 13.5px;
-  line-height: 1.65;
-  padding: 20px 24px;
+  line-height: 1.68;
+  padding: 4px 0 48px;
   border: none;
   resize: none;
   outline: none;
 }
 
-.preview-pane {
-  flex: 1;
-  min-width: 0;
-  overflow-y: auto;
-  padding: 22px 28px;
-}
-
 .md-preview {
-  max-width: 74ch;
-  margin: 0 auto;
   color: var(--text-primary);
   font-size: 14.5px;
   line-height: 1.72;
+}
+
+/* Live Preview Editable Blocks */
+.live-blocks {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.live-block {
+  position: relative;
+  border-radius: var(--radius-md);
+  padding: 3px 10px;
+  margin: 0 -10px;
+  border: 1px solid transparent;
+  transition: background-color 0.12s, border-color 0.12s;
+  cursor: text;
+}
+
+.live-block:hover {
+  background: rgba(255, 255, 255, 0.025);
+  border-color: rgba(255, 255, 255, 0.05);
+}
+
+.live-block.editing {
+  background: var(--bg-sidebar);
+  border-color: rgba(167, 139, 250, 0.45);
+  padding: 8px 12px;
+  margin: 4px -10px;
+  cursor: default;
+}
+
+.live-block.has-peer {
+  border-left: 3px solid var(--peer-color, var(--lantern));
+  padding-left: 11px;
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.block-peer-badge {
+  position: absolute;
+  top: -10px;
+  right: 34px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #111115;
+  z-index: 4;
+  pointer-events: none;
+}
+
+.block-edit-btn {
+  position: absolute;
+  top: 5px;
+  right: 6px;
+  opacity: 0;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-elevated);
+  color: var(--text-muted);
+  border-radius: 5px;
+  width: 24px;
+  height: 24px;
+  font-size: 12px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  z-index: 3;
+  transition: opacity 0.12s, color 0.12s, border-color 0.12s;
+}
+
+.live-block:hover .block-edit-btn,
+.block-edit-btn:focus-visible {
+  opacity: 1;
+}
+.block-edit-btn:hover {
+  color: #ffffff;
+  border-color: var(--accent-bright);
+}
+
+.block-editor-textarea {
+  width: 100%;
+  background: transparent;
+  border: none;
+  outline: none;
+  resize: none;
+  overflow: hidden;
+  color: var(--text-primary);
+  font-family: var(--font-mono);
+  font-size: 13.5px;
+  line-height: 1.65;
+  display: block;
+  padding: 0;
+}
+
+.block-editor-textarea.kind-h1 {
+  font-family: var(--font-sans);
+  font-size: 1.6rem;
+  font-weight: 700;
+  color: #ffffff;
+  line-height: 1.3;
+}
+.block-editor-textarea.kind-h2 {
+  font-family: var(--font-sans);
+  font-size: 1.25rem;
+  font-weight: 600;
+  color: #f4f4f8;
+  line-height: 1.35;
+}
+.block-editor-textarea.kind-h3 {
+  font-family: var(--font-sans);
+  font-size: 1.06rem;
+  font-weight: 600;
+  color: #e2e2ee;
+  line-height: 1.4;
+}
+
+.block-editor-bar {
+  margin-top: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.block-editor-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.block-done-btn {
+  border: 1px solid rgba(167, 139, 250, 0.4);
+  background: var(--accent-soft);
+  color: #e9d5ff;
+  border-radius: 5px;
+  padding: 2px 9px;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+.block-done-btn:hover {
+  background: var(--accent);
+  color: #ffffff;
+}
+
+.append-block-area {
+  margin-top: 18px;
+  width: 100%;
+  min-height: 64px;
+  border: 1px dashed transparent;
+  border-radius: var(--radius-md);
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 13px;
+  text-align: left;
+  padding: 14px 10px;
+  cursor: text;
+  transition: border-color 0.14s, background-color 0.14s, color 0.14s;
+}
+.append-block-area:hover {
+  border-color: var(--border-subtle);
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--text-secondary);
+}
+
+.list-cont {
+  padding-left: 1.45rem;
+  margin-bottom: 0.3rem;
 }
 
 /* YAML Frontmatter Properties Card */
@@ -1784,12 +1964,12 @@ textarea:focus-visible {
 }
 
 @media (max-width: 640px) {
-  .mode-btn[data-mode="split"] {
-    display: none;
+  .single-doc-pane {
+    padding: 16px 16px 56px;
   }
-  .markdown-editor,
-  .preview-pane {
-    padding: 14px 16px;
+  .mode-btn {
+    padding: 4px 7px;
+    font-size: 11.5px;
   }
   .status-edited-by {
     display: none;

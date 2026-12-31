@@ -6,15 +6,42 @@ import { SEED_VAULT } from './seedData.js';
 const PRESENCE_TTL_MS = 22_000;
 const MAX_ACTIVITY_ITEMS = 50;
 
-const REDIS_VAULT_KEY = 'spirebound:vault:v2';
-const REDIS_PRESENCE_KEY = 'spirebound:presence:v2';
-const REDIS_ACTIVITY_KEY = 'spirebound:activity:v2';
+const REDIS_NOTES_HASH = 'spirebound:notes:v3';
+const REDIS_VERSION_KEY = 'spirebound:version:v3';
+const REDIS_EPOCH_KEY = 'spirebound:epoch:v3';
+const REDIS_SEEDED_KEY = 'spirebound:seeded:v3';
+const REDIS_PRESENCE_KEY = 'spirebound:presence:v3';
+const REDIS_ACTIVITY_KEY = 'spirebound:activity:v3';
 
 const LOCAL_STATE_FILE = path.resolve(process.cwd(), '.local-vault-state.json');
 
 function getRedisConfig() {
-  const url = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL;
-  const token = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN;
+  // Support standard Upstash, Vercel KV, or custom-prefixed Vercel Storage env vars
+  let url = process.env.UPSTASH_REDIS_REST_URL || process.env.KV_REST_API_URL || '';
+  let token = process.env.UPSTASH_REDIS_REST_TOKEN || process.env.KV_REST_API_TOKEN || '';
+
+  if (!url || !token) {
+    for (const [k, v] of Object.entries(process.env)) {
+      if (!v || k.includes('READ_ONLY')) continue;
+      if (
+        !url &&
+        (k.endsWith('_REDIS_REST_URL') ||
+          k.endsWith('_KV_REST_API_URL') ||
+          k.endsWith('_REST_API_URL'))
+      ) {
+        url = v;
+      }
+      if (
+        !token &&
+        (k.endsWith('_REDIS_REST_TOKEN') ||
+          k.endsWith('_KV_REST_API_TOKEN') ||
+          k.endsWith('_REST_API_TOKEN'))
+      ) {
+        token = v;
+      }
+    }
+  }
+
   if (url && token) {
     return { url: url.replace(/\/+$/, ''), token };
   }
@@ -27,21 +54,27 @@ export function getStorageMode() {
   return 'local-file';
 }
 
-function buildSeedState() {
-  const notes = SEED_VAULT.notes.map((n) => ({
+function buildSeedNotes() {
+  return SEED_VAULT.notes.map((n, idx) => ({
     id: n.id,
     title: n.title,
     folder: n.folder || '',
     content: n.content,
+    order: idx,
     updatedAt: n.updatedAt || Date.now(),
     updatedBy: n.updatedBy || 'Spirebound Vault',
     updatedByColor: '#a855f7',
     revision: 1
   }));
-  return {
-    version: 1,
-    notes
-  };
+}
+
+function sortNotesList(notes) {
+  return [...notes].sort((a, b) => {
+    const oa = Number.isFinite(a.order) ? a.order : 10_000;
+    const ob = Number.isFinite(b.order) ? b.order : 10_000;
+    if (oa !== ob) return oa - ob;
+    return (b.updatedAt || 0) - (a.updatedAt || 0);
+  });
 }
 
 // ============================================================================
@@ -85,10 +118,51 @@ async function redisPipeline(commands) {
   });
 }
 
+async function ensureRedisSeeded() {
+  const seeded = await redisCommand(['GET', REDIS_SEEDED_KEY]);
+  if (seeded) return;
+
+  const seedNotes = buildSeedNotes();
+  const hsetArgs = ['HSET', REDIS_NOTES_HASH];
+  for (const note of seedNotes) {
+    hsetArgs.push(note.id, JSON.stringify(note));
+  }
+  await redisPipeline([
+    hsetArgs,
+    ['SETNX', REDIS_VERSION_KEY, '1'],
+    ['SETNX', REDIS_EPOCH_KEY, '1'],
+    ['SET', REDIS_SEEDED_KEY, '1']
+  ]);
+}
+
+function parseRedisHash(rawArr) {
+  const list = [];
+  if (!Array.isArray(rawArr)) return list;
+  for (let i = 0; i < rawArr.length; i += 2) {
+    try {
+      const parsed = JSON.parse(rawArr[i + 1]);
+      if (parsed && parsed.id) list.push(parsed);
+    } catch {
+      // skip corrupt item
+    }
+  }
+  return sortNotesList(list);
+}
+
 // ============================================================================
 // Local file / Memory fallback store
 // ============================================================================
 let memoryStore = null;
+
+function createFreshLocalStore() {
+  return {
+    version: 1,
+    resetEpoch: 1,
+    notes: buildSeedNotes(),
+    presence: {},
+    activity: []
+  };
+}
 
 function loadLocalStore() {
   const mode = getStorageMode();
@@ -96,28 +170,24 @@ function loadLocalStore() {
     try {
       if (fs.existsSync(LOCAL_STATE_FILE)) {
         const parsed = JSON.parse(fs.readFileSync(LOCAL_STATE_FILE, 'utf8'));
-        if (parsed && parsed.vault && Array.isArray(parsed.vault.notes)) {
+        if (parsed && Array.isArray(parsed.notes) && parsed.notes.length > 0) {
+          parsed.version = Number(parsed.version || 1);
+          parsed.resetEpoch = Number(parsed.resetEpoch || 1);
+          parsed.presence = parsed.presence || {};
+          parsed.activity = parsed.activity || [];
           return parsed;
         }
       }
     } catch (err) {
       console.error('Failed reading local vault file:', err);
     }
-    const fresh = {
-      vault: buildSeedState(),
-      presence: {},
-      activity: []
-    };
+    const fresh = createFreshLocalStore();
     saveLocalStore(fresh);
     return fresh;
   }
 
   if (!memoryStore) {
-    memoryStore = {
-      vault: buildSeedState(),
-      presence: {},
-      activity: []
-    };
+    memoryStore = createFreshLocalStore();
   }
   return memoryStore;
 }
@@ -132,40 +202,375 @@ function saveLocalStore(store) {
 }
 
 // ============================================================================
-// Unified Store API
+// Unified Store API (Atomic Per-Note Operations)
 // ============================================================================
-export async function getVaultData() {
+export async function getVaultMeta() {
   if (getRedisConfig()) {
-    const raw = await redisCommand(['GET', REDIS_VAULT_KEY]);
-    if (raw) {
-      try {
-        const parsed = JSON.parse(raw);
-        if (parsed && Array.isArray(parsed.notes) && parsed.notes.length > 0) {
-          return parsed;
-        }
-      } catch {
-        // fall through to seed
-      }
-    }
-    const seeded = buildSeedState();
-    await redisCommand(['SET', REDIS_VAULT_KEY, JSON.stringify(seeded)]);
-    return seeded;
-  }
-  return loadLocalStore().vault;
-}
-
-export async function saveVaultData(vault) {
-  vault.version = (vault.version || 0) + 1;
-  if (getRedisConfig()) {
-    await redisCommand(['SET', REDIS_VAULT_KEY, JSON.stringify(vault)]);
-    return vault;
+    await ensureRedisSeeded();
+    const [ver, epoch] = await redisPipeline([
+      ['GET', REDIS_VERSION_KEY],
+      ['GET', REDIS_EPOCH_KEY]
+    ]);
+    return {
+      version: Number(ver || 1),
+      resetEpoch: Number(epoch || 1)
+    };
   }
   const store = loadLocalStore();
-  store.vault = vault;
-  saveLocalStore(store);
-  return vault;
+  return {
+    version: store.version || 1,
+    resetEpoch: store.resetEpoch || 1
+  };
 }
 
+export async function getVaultData() {
+  if (getRedisConfig()) {
+    await ensureRedisSeeded();
+    const [ver, epoch, rawHash] = await redisPipeline([
+      ['GET', REDIS_VERSION_KEY],
+      ['GET', REDIS_EPOCH_KEY],
+      ['HGETALL', REDIS_NOTES_HASH]
+    ]);
+    const notes = parseRedisHash(rawHash);
+    if (notes.length === 0) {
+      const seeded = buildSeedNotes();
+      const hsetArgs = ['HSET', REDIS_NOTES_HASH];
+      for (const n of seeded) hsetArgs.push(n.id, JSON.stringify(n));
+      await redisCommand(hsetArgs);
+      return {
+        version: Number(ver || 1),
+        resetEpoch: Number(epoch || 1),
+        notes: seeded
+      };
+    }
+    return {
+      version: Number(ver || 1),
+      resetEpoch: Number(epoch || 1),
+      notes
+    };
+  }
+
+  const store = loadLocalStore();
+  return {
+    version: store.version || 1,
+    resetEpoch: store.resetEpoch || 1,
+    notes: sortNotesList(store.notes)
+  };
+}
+
+export async function createNoteInStore(session, { title: rawTitle, folder: rawFolder, content }) {
+  const vault = await getVaultData();
+  const baseTitle =
+    typeof rawTitle === 'string' && rawTitle.trim()
+      ? rawTitle.trim().slice(0, 120)
+      : 'Новая заметка';
+  const folder =
+    typeof rawFolder === 'string'
+      ? rawFolder.trim().replace(/^\/+|\/+$/g, '').slice(0, 120)
+      : 'Spirebound';
+
+  let title = baseTitle;
+  let counter = 1;
+  while (vault.notes.some((n) => n.title.toLowerCase() === title.toLowerCase())) {
+    title = `${baseTitle} ${counter++}`;
+  }
+
+  const now = Date.now();
+  const minOrder = vault.notes.reduce((m, n) => Math.min(m, Number.isFinite(n.order) ? n.order : 0), 0);
+  const note = {
+    id: `note_${now}_${crypto.randomBytes(3).toString('hex')}`,
+    title,
+    folder,
+    content: typeof content === 'string' ? content : `# ${title}\n\n`,
+    order: minOrder - 1,
+    updatedAt: now,
+    updatedBy: session.name,
+    updatedByColor: session.color,
+    revision: 1
+  };
+
+  let version;
+  let resetEpoch;
+
+  if (getRedisConfig()) {
+    const [, newVer, epoch] = await redisPipeline([
+      ['HSET', REDIS_NOTES_HASH, note.id, JSON.stringify(note)],
+      ['INCR', REDIS_VERSION_KEY],
+      ['GET', REDIS_EPOCH_KEY]
+    ]);
+    version = Number(newVer);
+    resetEpoch = Number(epoch || 1);
+  } else {
+    const store = loadLocalStore();
+    store.notes.unshift(note);
+    store.version = (store.version || 1) + 1;
+    saveLocalStore(store);
+    version = store.version;
+    resetEpoch = store.resetEpoch || 1;
+  }
+
+  const activity = await recordActivity(session, 'created', {
+    noteId: note.id,
+    noteTitle: note.title,
+    detail: folder ? `в папке ${folder}` : 'в корне хранилища'
+  });
+
+  return { note, version, resetEpoch, activity };
+}
+
+export async function updateNoteInStore(session, { id, title, folder, content, actionType }) {
+  if (!id) throw Object.assign(new Error('Не указан id заметки'), { status: 400 });
+
+  let existing = null;
+
+  if (getRedisConfig()) {
+    await ensureRedisSeeded();
+    const raw = await redisCommand(['HGET', REDIS_NOTES_HASH, id]);
+    if (raw) {
+      existing = JSON.parse(raw);
+    }
+  } else {
+    const store = loadLocalStore();
+    existing = store.notes.find((n) => n.id === id) || null;
+  }
+
+  // Self-heal in ephemeral mode if a cold container receives an edit for a newly created note
+  if (!existing) {
+    if (getStorageMode() === 'ephemeral-memory' && typeof content === 'string') {
+      existing = {
+        id,
+        title: typeof title === 'string' && title.trim() ? title.trim().slice(0, 120) : 'Новая заметка',
+        folder: typeof folder === 'string' ? folder.trim().replace(/^\/+|\/+$/g, '').slice(0, 120) : 'Spirebound',
+        content,
+        order: -1,
+        updatedAt: Date.now(),
+        updatedBy: session.name,
+        updatedByColor: session.color,
+        revision: 0
+      };
+    } else {
+      throw Object.assign(new Error('Заметка не найдена'), { status: 404 });
+    }
+  }
+
+  const nextTitle =
+    typeof title === 'string' ? title.trim().slice(0, 120) || 'Без названия' : existing.title;
+  const nextFolder =
+    typeof folder === 'string'
+      ? folder.trim().replace(/^\/+|\/+$/g, '').slice(0, 120)
+      : existing.folder || '';
+  const nextContent = typeof content === 'string' ? content : existing.content;
+  const titleChanged = nextTitle !== existing.title;
+
+  const updated = {
+    ...existing,
+    title: nextTitle,
+    folder: nextFolder,
+    content: nextContent,
+    updatedAt: Date.now(),
+    updatedBy: session.name,
+    updatedByColor: session.color,
+    revision: (existing.revision || 1) + 1
+  };
+
+  let version;
+  let resetEpoch;
+
+  if (getRedisConfig()) {
+    // Atomic single-note write: concurrent edits on other notes are NEVER overwritten!
+    const [, newVer, epoch] = await redisPipeline([
+      ['HSET', REDIS_NOTES_HASH, updated.id, JSON.stringify(updated)],
+      ['INCR', REDIS_VERSION_KEY],
+      ['GET', REDIS_EPOCH_KEY]
+    ]);
+    version = Number(newVer);
+    resetEpoch = Number(epoch || 1);
+  } else {
+    const store = loadLocalStore();
+    const idx = store.notes.findIndex((n) => n.id === updated.id);
+    if (idx === -1) store.notes.unshift(updated);
+    else store.notes[idx] = updated;
+    store.version = (store.version || 1) + 1;
+    saveLocalStore(store);
+    version = store.version;
+    resetEpoch = store.resetEpoch || 1;
+  }
+
+  const logAction =
+    actionType === 'toggled_task'
+      ? 'toggled_task'
+      : titleChanged && nextContent === existing.content
+        ? 'renamed'
+        : 'edited';
+
+  const activity = await recordActivity(session, logAction, {
+    noteId: updated.id,
+    noteTitle: updated.title,
+    detail: titleChanged ? `← ${existing.title}` : ''
+  });
+
+  return { note: updated, version, resetEpoch, activity };
+}
+
+export async function deleteNoteInStore(session, id) {
+  if (!id) throw Object.assign(new Error('Не указан id заметки'), { status: 400 });
+
+  const vault = await getVaultData();
+  const target = vault.notes.find((n) => n.id === id);
+  if (!target) throw Object.assign(new Error('Заметка не найдена'), { status: 404 });
+  if (vault.notes.length <= 1) {
+    throw Object.assign(new Error('Нельзя удалить последнюю заметку в хранилище'), { status: 400 });
+  }
+
+  let version;
+  let resetEpoch;
+
+  if (getRedisConfig()) {
+    const [, newVer, epoch] = await redisPipeline([
+      ['HDEL', REDIS_NOTES_HASH, id],
+      ['INCR', REDIS_VERSION_KEY],
+      ['GET', REDIS_EPOCH_KEY]
+    ]);
+    version = Number(newVer);
+    resetEpoch = Number(epoch || 1);
+  } else {
+    const store = loadLocalStore();
+    store.notes = store.notes.filter((n) => n.id !== id);
+    store.version = (store.version || 1) + 1;
+    saveLocalStore(store);
+    version = store.version;
+    resetEpoch = store.resetEpoch || 1;
+  }
+
+  const activity = await recordActivity(session, 'deleted', {
+    noteId: null,
+    noteTitle: target.title
+  });
+
+  return { deletedId: id, version, resetEpoch, activity };
+}
+
+export async function hydrateEphemeralStore(incomingNotes, incomingVersion, incomingEpoch) {
+  if (getStorageMode() !== 'ephemeral-memory') {
+    return getVaultData();
+  }
+  const store = loadLocalStore();
+  if (
+    Array.isArray(incomingNotes) &&
+    incomingNotes.length > 0 &&
+    (incomingEpoch > store.resetEpoch ||
+      (incomingEpoch === store.resetEpoch && incomingVersion > store.version))
+  ) {
+    store.notes = incomingNotes.map((n, idx) => ({
+      id: String(n.id || `note_${idx}`),
+      title: String(n.title || 'Без названия').slice(0, 120),
+      folder: String(n.folder || '').trim().replace(/^\/+|\/+$/g, '').slice(0, 120),
+      content: String(n.content || ''),
+      order: Number.isFinite(n.order) ? n.order : idx,
+      updatedAt: Number.isFinite(n.updatedAt) ? n.updatedAt : Date.now(),
+      updatedBy: String(n.updatedBy || 'Путник'),
+      updatedByColor: String(n.updatedByColor || '#a855f7'),
+      revision: Number.isFinite(n.revision) ? n.revision : 1
+    }));
+    store.version = Math.max(store.version + 1, Number(incomingVersion || 1));
+    store.resetEpoch = Math.max(store.resetEpoch, Number(incomingEpoch || 1));
+    saveLocalStore(store);
+  }
+  return {
+    version: store.version,
+    resetEpoch: store.resetEpoch,
+    notes: sortNotesList(store.notes)
+  };
+}
+
+export async function resetVaultToSeed(session) {
+  const seeded = buildSeedNotes();
+  let version;
+  let resetEpoch;
+
+  if (getRedisConfig()) {
+    const hsetArgs = ['HSET', REDIS_NOTES_HASH];
+    for (const n of seeded) hsetArgs.push(n.id, JSON.stringify(n));
+    const [, , newVer, newEpoch] = await redisPipeline([
+      ['DEL', REDIS_NOTES_HASH],
+      hsetArgs,
+      ['INCR', REDIS_VERSION_KEY],
+      ['INCR', REDIS_EPOCH_KEY],
+      ['SET', REDIS_SEEDED_KEY, '1']
+    ]);
+    version = Number(newVer);
+    resetEpoch = Number(newEpoch);
+  } else {
+    const store = loadLocalStore();
+    store.notes = seeded;
+    store.version = (store.version || 1) + 1;
+    store.resetEpoch = (store.resetEpoch || 1) + 1;
+    saveLocalStore(store);
+    version = store.version;
+    resetEpoch = store.resetEpoch;
+  }
+
+  const activity = await recordActivity(session, 'reset', {
+    detail: 'Восстановлена базовая версия Spirebound'
+  });
+
+  return { vault: { version, resetEpoch, notes: seeded }, activity };
+}
+
+export async function importVaultNotes(session, incomingNotes) {
+  const cleaned = incomingNotes.map((n, i) => ({
+    id:
+      typeof n.id === 'string' && n.id.trim()
+        ? n.id.trim()
+        : `note_imp_${Date.now()}_${i}`,
+    title:
+      typeof n.title === 'string' && n.title.trim()
+        ? n.title.trim().slice(0, 120)
+        : 'Без названия',
+    folder: typeof n.folder === 'string' ? n.folder.trim().replace(/^\/+|\/+$/g, '') : '',
+    content: typeof n.content === 'string' ? n.content : '',
+    order: i,
+    updatedAt: Number.isFinite(n.updatedAt) ? n.updatedAt : Date.now(),
+    updatedBy: session.name,
+    updatedByColor: session.color,
+    revision: Number.isFinite(n.revision) ? n.revision : 1
+  }));
+
+  let version;
+  let resetEpoch;
+
+  if (getRedisConfig()) {
+    const hsetArgs = ['HSET', REDIS_NOTES_HASH];
+    for (const n of cleaned) hsetArgs.push(n.id, JSON.stringify(n));
+    const [, , newVer, newEpoch] = await redisPipeline([
+      ['DEL', REDIS_NOTES_HASH],
+      hsetArgs,
+      ['INCR', REDIS_VERSION_KEY],
+      ['INCR', REDIS_EPOCH_KEY],
+      ['SET', REDIS_SEEDED_KEY, '1']
+    ]);
+    version = Number(newVer);
+    resetEpoch = Number(newEpoch);
+  } else {
+    const store = loadLocalStore();
+    store.notes = cleaned;
+    store.version = (store.version || 1) + 1;
+    store.resetEpoch = (store.resetEpoch || 1) + 1;
+    saveLocalStore(store);
+    version = store.version;
+    resetEpoch = store.resetEpoch;
+  }
+
+  const activity = await recordActivity(session, 'imported', {
+    detail: `Импортировано заметок: ${cleaned.length}`
+  });
+
+  return { vault: { version, resetEpoch, notes: cleaned }, activity };
+}
+
+// ============================================================================
+// Activity & Presence
+// ============================================================================
 export async function getActivityList() {
   if (getRedisConfig()) {
     const raw = await redisCommand(['GET', REDIS_ACTIVITY_KEY]);
@@ -196,7 +601,6 @@ export async function recordActivity(session, action, { noteId = null, noteTitle
 
   let list = await getActivityList();
 
-  // Coalesce rapid consecutive edits by the same user on the same note within 15s
   if (
     action === 'edited' &&
     list.length > 0 &&
@@ -244,14 +648,10 @@ export async function updatePresence(session, patch = {}) {
     if (Array.isArray(rawMap)) {
       for (let i = 0; i < rawMap.length; i += 2) {
         const uid = rawMap[i];
-        const val = rawMap[i + 1];
         try {
-          const parsed = JSON.parse(val);
-          if (now - parsed.lastSeen <= PRESENCE_TTL_MS) {
-            active.push(parsed);
-          } else {
-            staleUids.push(uid);
-          }
+          const parsed = JSON.parse(rawMap[i + 1]);
+          if (now - parsed.lastSeen <= PRESENCE_TTL_MS) active.push(parsed);
+          else staleUids.push(uid);
         } catch {
           staleUids.push(uid);
         }
@@ -268,11 +668,8 @@ export async function updatePresence(session, patch = {}) {
   store.presence[session.uid] = record;
   const active = [];
   for (const [uid, rec] of Object.entries(store.presence)) {
-    if (now - rec.lastSeen <= PRESENCE_TTL_MS) {
-      active.push(rec);
-    } else {
-      delete store.presence[uid];
-    }
+    if (now - rec.lastSeen <= PRESENCE_TTL_MS) active.push(rec);
+    else delete store.presence[uid];
   }
   saveLocalStore(store);
   active.sort((a, b) => b.lastSeen - a.lastSeen);
@@ -312,57 +709,4 @@ export async function getOnlineUsers() {
   return Object.values(store.presence || {})
     .filter((rec) => now - rec.lastSeen <= PRESENCE_TTL_MS)
     .sort((a, b) => b.lastSeen - a.lastSeen);
-}
-
-export async function resetVaultToSeed(session) {
-  const seeded = buildSeedState();
-  const current = await getVaultData();
-  seeded.version = (current.version || 0) + 1;
-
-  if (getRedisConfig()) {
-    await redisCommand(['SET', REDIS_VAULT_KEY, JSON.stringify(seeded)]);
-  } else {
-    const store = loadLocalStore();
-    store.vault = seeded;
-    saveLocalStore(store);
-  }
-  const activity = await recordActivity(session, 'reset', {
-    detail: 'Восстановлена базовая версия Spirebound'
-  });
-  return { vault: seeded, activity };
-}
-
-export async function importVaultNotes(session, incomingNotes) {
-  const current = await getVaultData();
-  const cleaned = incomingNotes.map((n, i) => ({
-    id:
-      typeof n.id === 'string' && n.id.trim()
-        ? n.id.trim()
-        : `note_imp_${Date.now()}_${i}`,
-    title: typeof n.title === 'string' && n.title.trim() ? n.title.trim().slice(0, 120) : 'Без названия',
-    folder: typeof n.folder === 'string' ? n.folder.trim().replace(/^\/+|\/+$/g, '') : '',
-    content: typeof n.content === 'string' ? n.content : '',
-    updatedAt: Number.isFinite(n.updatedAt) ? n.updatedAt : Date.now(),
-    updatedBy: session.name,
-    updatedByColor: session.color,
-    revision: Number.isFinite(n.revision) ? n.revision : 1
-  }));
-
-  const nextVault = {
-    version: (current.version || 0) + 1,
-    notes: cleaned
-  };
-
-  if (getRedisConfig()) {
-    await redisCommand(['SET', REDIS_VAULT_KEY, JSON.stringify(nextVault)]);
-  } else {
-    const store = loadLocalStore();
-    store.vault = nextVault;
-    saveLocalStore(store);
-  }
-
-  const activity = await recordActivity(session, 'imported', {
-    detail: `Импортировано заметок: ${cleaned.length}`
-  });
-  return { vault: nextVault, activity };
 }

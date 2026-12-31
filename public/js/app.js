@@ -4,14 +4,18 @@ import {
   extractHeadings,
   extractTags,
   extractWikilinks,
-  renderMarkdown
+  parseBlocks,
+  renderBlockHtml,
+  renderMarkdown,
+  replaceBlockInContent
 } from './markdown.js';
 import { KnowledgeGraph } from './graph.js';
 
 const PREF_NAME_KEY = 'spirebound_user_name';
 const PREF_COLOR_KEY = 'spirebound_user_color';
-const SYNC_INTERVAL_MS = 1600;
-const SAVE_DEBOUNCE_MS = 550;
+const VAULT_CACHE_KEY = 'spirebound_vault_cache_v3';
+const SYNC_INTERVAL_MS = 1800;
+const SAVE_DEBOUNCE_MS = 650;
 
 const state = {
   user: null,
@@ -19,18 +23,25 @@ const state = {
   selectedColor: localStorage.getItem(PREF_COLOR_KEY) || '#f59e0b',
   notes: [],
   version: 0,
+  resetEpoch: 1,
   storageMode: 'local-file',
   activeNoteId: null,
   onlineUsers: [],
   activity: [],
   searchQuery: '',
   tagFilter: null,
-  viewMode: window.innerWidth < 640 ? 'preview' : 'split',
+  viewMode: 'live', // 'live' | 'source' | 'read' | 'graph'
   rightTab: 'live',
   collapsedFolders: new Set(),
+  blocks: [],
+  editingBlockIndex: null,
+  activeInlineTextarea: null,
   isTyping: false,
   typingTimer: null,
   dirtyNoteId: null,
+  saveInFlight: 0,
+  opSeq: 0,
+  lastMutationSeq: 0,
   saveTimer: null,
   syncTimer: null,
   inFlightSync: false,
@@ -103,11 +114,15 @@ const el = {
   formattingToolbar: document.getElementById('formattingToolbar'),
   insertTableBtn: document.getElementById('insertTableBtn'),
   quickSwitcherBtn: document.getElementById('quickSwitcherBtn'),
-  editorPane: document.getElementById('editorPane'),
-  previewPane: document.getElementById('previewPane'),
-  fullGraphPane: document.getElementById('fullGraphPane'),
+
+  liveDocPane: document.getElementById('liveDocPane'),
+  liveBlocksContainer: document.getElementById('liveBlocksContainer'),
+  appendBlockArea: document.getElementById('appendBlockArea'),
+  sourcePane: document.getElementById('sourcePane'),
   markdownEditor: document.getElementById('markdownEditor'),
-  markdownPreview: document.getElementById('markdownPreview'),
+  readPane: document.getElementById('readPane'),
+  readPreview: document.getElementById('readPreview'),
+  fullGraphPane: document.getElementById('fullGraphPane'),
 
   statusWords: document.getElementById('statusWords'),
   statusLinks: document.getElementById('statusLinks'),
@@ -164,15 +179,64 @@ const el = {
 // ============================================================================
 // Helpers
 // ============================================================================
+function persistLocalCache() {
+  try {
+    localStorage.setItem(
+      VAULT_CACHE_KEY,
+      JSON.stringify({
+        version: state.version,
+        resetEpoch: state.resetEpoch,
+        notes: state.notes
+      })
+    );
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+function readLocalCache() {
+  try {
+    const raw = localStorage.getItem(VAULT_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (parsed && Array.isArray(parsed.notes) && parsed.notes.length > 0) {
+      return parsed;
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 function getActiveNote() {
   return state.notes.find((n) => n.id === state.activeNoteId) || null;
 }
 
 function getCursorLine() {
-  const editor = el.markdownEditor;
-  if (!editor) return 1;
-  const pos = editor.selectionStart || 0;
-  return editor.value.slice(0, pos).split('\n').length;
+  if (state.viewMode === 'source' && el.markdownEditor) {
+    const pos = el.markdownEditor.selectionStart || 0;
+    return el.markdownEditor.value.slice(0, pos).split('\n').length;
+  }
+  if (
+    state.viewMode === 'live' &&
+    state.editingBlockIndex !== null &&
+    state.blocks[state.editingBlockIndex]
+  ) {
+    const blk = state.blocks[state.editingBlockIndex];
+    const ta = state.activeInlineTextarea;
+    if (ta) {
+      const relLines = ta.value.slice(0, ta.selectionStart || 0).split('\n').length - 1;
+      return blk.startLine + 1 + relLines;
+    }
+    return blk.startLine + 1;
+  }
+  return 1;
+}
+
+function autoSizeTextarea(ta) {
+  if (!ta) return;
+  ta.style.height = 'auto';
+  ta.style.height = Math.max(28, ta.scrollHeight) + 'px';
 }
 
 function formatRelativeTime(ts) {
@@ -341,10 +405,35 @@ async function enterWorkspace() {
   try {
     const data = await api.fetchVault();
     state.notes = data.notes || [];
-    state.version = data.version || 0;
+    state.version = Number(data.version || 1);
+    state.resetEpoch = Number(data.resetEpoch || 1);
     state.onlineUsers = data.onlineUsers || [];
     state.activity = data.activity || [];
     state.storageMode = data.storageMode || state.storageMode;
+
+    // In ephemeral Vercel memory mode (before Upstash Redis is attached),
+    // restore local cache if a cold serverless restart reset the container back to seed v1.
+    if (state.storageMode === 'ephemeral-memory') {
+      const cached = readLocalCache();
+      const cacheIsNewer =
+        cached &&
+        (Number(cached.resetEpoch || 1) > state.resetEpoch ||
+          (Number(cached.resetEpoch || 1) === state.resetEpoch &&
+            Number(cached.version || 0) > state.version));
+      if (cacheIsNewer) {
+        state.notes = cached.notes;
+        state.version = Number(cached.version);
+        state.resetEpoch = Number(cached.resetEpoch || 1);
+        api
+          .hydrateVault({
+            notes: state.notes,
+            version: state.version,
+            resetEpoch: state.resetEpoch
+          })
+          .catch(() => {});
+      }
+    }
+    persistLocalCache();
 
     const hashId = location.hash ? decodeURIComponent(location.hash.slice(1)) : null;
     const target = state.notes.find((n) => n.id === hashId) || state.notes[0];
@@ -371,10 +460,12 @@ function startSyncLoop() {
 async function runSyncNow() {
   if (!state.user || state.inFlightSync) return;
   state.inFlightSync = true;
+  const seqAtStart = state.opSeq;
   try {
     const active = getActiveNote();
     const res = await api.sync({
       clientVersion: state.version,
+      clientEpoch: state.resetEpoch,
       noteId: active?.id || null,
       noteTitle: active?.title || '',
       isTyping: state.isTyping,
@@ -386,8 +477,22 @@ async function runSyncNow() {
     state.storageMode = res.storageMode || state.storageMode;
     renderStorageModeBadge();
 
-    if (res.changed && Array.isArray(res.notes)) {
-      applyRemoteNotes(res.notes, res.version);
+    // If a cold Vercel Lambda (no Redis yet) is behind our local vault, hydrate it instead of reverting!
+    if (res.needsHydration && state.notes.length > 0 && state.saveInFlight === 0) {
+      await api
+        .hydrateVault({
+          notes: state.notes,
+          version: state.version,
+          resetEpoch: state.resetEpoch
+        })
+        .catch(() => {});
+    } else if (res.changed && Array.isArray(res.notes)) {
+      // Discard stale poll responses that raced with a newer local save/create/delete
+      if (state.saveInFlight === 0 && seqAtStart >= state.lastMutationSeq) {
+        applyRemoteNotes(res.notes, Number(res.version || 0), Number(res.resetEpoch || 1));
+      }
+    } else if (state.viewMode === 'live' && state.editingBlockIndex === null) {
+      updateLivePeerHighlights();
     }
 
     renderPresenceAndActivity();
@@ -407,21 +512,43 @@ async function runSyncNow() {
   }
 }
 
-function applyRemoteNotes(remoteNotes, remoteVersion) {
-  // Preserve unsaved local draft of the note the user is actively typing in
+function applyRemoteNotes(remoteNotes, remoteVersion, remoteEpoch) {
+  const isNewerEpoch = remoteEpoch > state.resetEpoch;
+  const isNewerVersion = remoteEpoch === state.resetEpoch && remoteVersion > state.version;
+  if (!isNewerEpoch && !isNewerVersion) {
+    return; // NEVER revert to an older server version!
+  }
+
+  const localMap = new Map(state.notes.map((n) => [n.id, n]));
   const merged = remoteNotes.map((rn) => {
-    if (state.dirtyNoteId && rn.id === state.dirtyNoteId) {
-      const localDraft = state.notes.find((ln) => ln.id === rn.id);
-      if (localDraft) return localDraft;
+    const local = localMap.get(rn.id);
+    if (!isNewerEpoch && local) {
+      // Never clobber the note we currently have unsaved edits on
+      if (state.dirtyNoteId === rn.id) {
+        return local;
+      }
+      // Keep local note if it has a strictly higher confirmed revision
+      if ((local.revision || 0) > (rn.revision || 0)) {
+        return local;
+      }
     }
     return rn;
   });
 
+  // Preserve any dirty local note that may not yet exist on a stale cold instance
+  if (!isNewerEpoch && state.dirtyNoteId && !merged.some((n) => n.id === state.dirtyNoteId)) {
+    const localDirty = localMap.get(state.dirtyNoteId);
+    if (localDirty) merged.unshift(localDirty);
+  }
+
   state.notes = merged;
   state.version = remoteVersion;
+  state.resetEpoch = remoteEpoch;
+  persistLocalCache();
 
   if (!state.notes.find((n) => n.id === state.activeNoteId)) {
     state.activeNoteId = state.notes[0]?.id || null;
+    state.editingBlockIndex = null;
   }
 
   renderAll(true);
@@ -432,15 +559,21 @@ function applyRemoteNotes(remoteNotes, remoteVersion) {
 // CRUD Operations
 // ============================================================================
 function selectNote(id) {
+  commitActiveBlockIfNeeded();
   if (state.dirtyNoteId && state.dirtyNoteId !== id) {
     flushPendingSave();
   }
   state.activeNoteId = id;
+  state.editingBlockIndex = null;
+  state.activeInlineTextarea = null;
   location.hash = encodeURIComponent(id);
   if (state.viewMode === 'graph') {
-    setViewMode(window.innerWidth < 640 ? 'preview' : 'split');
+    setViewMode('live');
   }
   renderAll(false);
+  el.liveDocPane.scrollTop = 0;
+  el.readPane.scrollTop = 0;
+  el.sourcePane.scrollTop = 0;
   closeMobileSidebars();
   runSyncNow();
 }
@@ -449,6 +582,8 @@ function scheduleSave(actionType = 'edited') {
   const note = getActiveNote();
   if (!note) return;
   state.dirtyNoteId = note.id;
+  state.lastMutationSeq = ++state.opSeq;
+  persistLocalCache();
   setSyncState('syncing', 'Сохранение...');
   clearTimeout(state.saveTimer);
   state.saveTimer = setTimeout(() => flushPendingSave(actionType), SAVE_DEBOUNCE_MS);
@@ -464,44 +599,76 @@ async function flushPendingSave(actionType = 'edited') {
     return;
   }
 
+  // Snapshot exact fields being sent so typing during network flight is NEVER overwritten!
+  const sentTitle = note.title;
+  const sentFolder = note.folder;
+  const sentContent = note.content;
+  state.saveInFlight++;
+  state.lastMutationSeq = ++state.opSeq;
+
   try {
     const res = await api.updateNote({
       id: note.id,
-      title: note.title,
-      folder: note.folder,
-      content: note.content,
+      title: sentTitle,
+      folder: sentFolder,
+      content: sentContent,
       actionType
     });
-    if (state.dirtyNoteId === noteId) {
-      state.dirtyNoteId = null;
-    }
-    Object.assign(note, res.note);
-    state.version = res.version;
+
+    const userTypedMore =
+      note.content !== sentContent ||
+      note.title !== sentTitle ||
+      note.folder !== sentFolder;
+
+    state.version = Math.max(state.version, Number(res.version || state.version));
+    state.resetEpoch = Math.max(state.resetEpoch, Number(res.resetEpoch || state.resetEpoch));
     state.activity = res.activity || state.activity;
-    setSyncState('ok', 'Синхронизировано');
+
+    if (!userTypedMore) {
+      if (state.dirtyNoteId === noteId) state.dirtyNoteId = null;
+      Object.assign(note, res.note);
+      setSyncState('ok', 'Синхронизировано');
+    } else {
+      // Keep newer local text and update metadata revision
+      note.revision = res.note.revision;
+      scheduleSave('edited');
+    }
+
+    persistLocalCache();
     renderStatusBar();
     renderPresenceAndActivity();
     broadcastChannel?.postMessage({ type: 'PING_SYNC' });
   } catch (err) {
     setSyncState('warn', 'Ошибка сохранения');
     showToast(err.message || 'Не удалось сохранить заметку');
+  } finally {
+    state.saveInFlight = Math.max(0, state.saveInFlight - 1);
+    state.lastMutationSeq = ++state.opSeq;
   }
 }
 
 async function createNoteImmediate(title, folder = 'Spirebound', content) {
+  state.saveInFlight++;
+  state.lastMutationSeq = ++state.opSeq;
   try {
+    commitActiveBlockIfNeeded();
     setSyncState('syncing', 'Создание...');
     const res = await api.createNote({ title, folder, content });
     state.notes.unshift(res.note);
-    state.version = res.version;
+    state.version = Math.max(state.version, Number(res.version || state.version));
+    state.resetEpoch = Math.max(state.resetEpoch, Number(res.resetEpoch || state.resetEpoch));
     state.activity = res.activity || state.activity;
     state.onlineUsers = res.onlineUsers || state.onlineUsers;
+    persistLocalCache();
     selectNote(res.note.id);
     showToast(`Создана заметка «${res.note.title}»`);
     setSyncState('ok', 'Синхронизировано');
     broadcastChannel?.postMessage({ type: 'PING_SYNC' });
   } catch (err) {
     showToast(err.message || 'Не удалось создать заметку');
+  } finally {
+    state.saveInFlight = Math.max(0, state.saveInFlight - 1);
+    state.lastMutationSeq = ++state.opSeq;
   }
 }
 
@@ -527,10 +694,14 @@ function askDeleteNote(id) {
       try {
         const res = await api.deleteNote(id);
         state.notes = state.notes.filter((n) => n.id !== id);
-        state.version = res.version;
+        state.version = Math.max(state.version, Number(res.version || state.version));
+        state.resetEpoch = Math.max(state.resetEpoch, Number(res.resetEpoch || state.resetEpoch));
         state.activity = res.activity || state.activity;
+        state.lastMutationSeq = ++state.opSeq;
+        persistLocalCache();
         if (state.activeNoteId === id) {
           state.activeNoteId = state.notes[0]?.id || null;
+          state.editingBlockIndex = null;
         }
         renderAll(false);
         showToast(`Удалена заметка «${note.title}»`);
@@ -543,16 +714,406 @@ function askDeleteNote(id) {
 }
 
 // ============================================================================
-// Rendering
+// Single-Pane Obsidian Live Preview Block Editor
+// ============================================================================
+function getPeersOnActiveNote() {
+  const active = getActiveNote();
+  if (!active) return [];
+  return (state.onlineUsers || []).filter(
+    (u) => u.uid !== state.user?.uid && u.noteId === active.id
+  );
+}
+
+function findPeersForBlock(block, peers) {
+  return peers.filter((p) => {
+    const line = p.cursorLine || 1;
+    return line >= block.startLine + 1 && line <= block.endLine + 1;
+  });
+}
+
+function renderLiveDocument(fromRemote = false) {
+  const note = getActiveNote();
+  if (!note) {
+    el.liveBlocksContainer.innerHTML = '';
+    state.blocks = [];
+    return;
+  }
+
+  // If user is actively editing a block and a remote update arrives on this note,
+  // avoid wiping the active textarea mid-keystroke.
+  if (fromRemote && state.editingBlockIndex !== null && state.activeInlineTextarea) {
+    updateLivePeerHighlights();
+    return;
+  }
+
+  const blocks = parseBlocks(note.content);
+  state.blocks = blocks;
+  const noteTitleSet = new Set(state.notes.map((n) => (n.title || '').toLowerCase()));
+  const peers = getPeersOnActiveNote();
+
+  if (blocks.length === 0) {
+    el.liveBlocksContainer.innerHTML =
+      '<div class="empty-muted" style="padding:12px 0">Пустая заметка. Нажмите ниже, чтобы начать писать.</div>';
+    return;
+  }
+
+  el.liveBlocksContainer.innerHTML = blocks
+    .map((block, idx) => {
+      const isEditing = state.editingBlockIndex === idx;
+      const blockPeers = findPeersForBlock(block, peers);
+      const primaryPeer = blockPeers[0] || null;
+      const peerClass = primaryPeer ? ' has-peer' : '';
+      const peerStyle = primaryPeer ? ` style="--peer-color:${escapeHtml(primaryPeer.color)}"` : '';
+      const peerBadge = primaryPeer
+        ? `<span class="block-peer-badge" style="background:${escapeHtml(primaryPeer.color)}">${escapeHtml(primaryPeer.name)}${primaryPeer.isTyping ? ' • печатает' : ''}</span>`
+        : '';
+
+      if (isEditing) {
+        const kindClass =
+          block.type === 'h1' || block.type === 'h2' || block.type === 'h3'
+            ? `kind-${block.type}`
+            : '';
+        return `
+          <div class="live-block editing${peerClass}" data-block-index="${idx}"${peerStyle}>
+            ${peerBadge}
+            <textarea class="block-editor-textarea ${kindClass}" data-inline-editor="${idx}" spellcheck="false">${escapeHtml(block.raw)}</textarea>
+            <div class="block-editor-bar">
+              <span>Esc или клик вне блока — готово • Ctrl+Enter</span>
+              <div class="block-editor-actions">
+                <button type="button" class="block-done-btn" data-finish-block="${idx}">Готово</button>
+              </div>
+            </div>
+          </div>
+        `;
+      }
+
+      const rendered = renderBlockHtml(block, noteTitleSet);
+      return `
+        <div class="live-block${peerClass}" data-block-index="${idx}"${peerStyle}>
+          ${peerBadge}
+          <button type="button" class="block-edit-btn" data-edit-block="${idx}" title="Редактировать блок" aria-label="Редактировать блок">✎</button>
+          <div class="live-block-rendered">${rendered}</div>
+        </div>
+      `;
+    })
+    .join('');
+
+  if (state.editingBlockIndex !== null) {
+    const ta = el.liveBlocksContainer.querySelector(
+      `textarea[data-inline-editor="${state.editingBlockIndex}"]`
+    );
+    state.activeInlineTextarea = ta;
+    if (ta) {
+      autoSizeTextarea(ta);
+      wireInlineTextarea(ta, state.editingBlockIndex);
+    }
+  } else {
+    state.activeInlineTextarea = null;
+  }
+
+  renderMermaidDiagrams(el.liveBlocksContainer);
+}
+
+function updateLivePeerHighlights() {
+  const peers = getPeersOnActiveNote();
+  const blockEls = el.liveBlocksContainer.querySelectorAll('.live-block');
+  blockEls.forEach((node) => {
+    const idx = Number(node.dataset.blockIndex);
+    const block = state.blocks[idx];
+    if (!block) return;
+    const blockPeers = findPeersForBlock(block, peers);
+    const primary = blockPeers[0] || null;
+    const existingBadge = node.querySelector('.block-peer-badge');
+    if (primary) {
+      node.classList.add('has-peer');
+      node.style.setProperty('--peer-color', primary.color);
+      const label = `${primary.name}${primary.isTyping ? ' • печатает' : ''}`;
+      if (existingBadge) {
+        existingBadge.textContent = label;
+        existingBadge.style.background = primary.color;
+      } else {
+        const badge = document.createElement('span');
+        badge.className = 'block-peer-badge';
+        badge.style.background = primary.color;
+        badge.textContent = label;
+        node.prepend(badge);
+      }
+    } else {
+      node.classList.remove('has-peer');
+      node.style.removeProperty('--peer-color');
+      if (existingBadge) existingBadge.remove();
+    }
+  });
+}
+
+function startEditingBlock(index, cursorAtEnd = true) {
+  if (state.viewMode !== 'live') return;
+  if (state.editingBlockIndex === index && state.activeInlineTextarea) {
+    state.activeInlineTextarea.focus();
+    return;
+  }
+
+  commitActiveBlockIfNeeded(false);
+
+  const note = getActiveNote();
+  if (!note) return;
+  state.blocks = parseBlocks(note.content);
+  if (index < 0 || index >= state.blocks.length) return;
+
+  state.editingBlockIndex = index;
+  renderLiveDocument(false);
+
+  const ta = state.activeInlineTextarea;
+  if (ta) {
+    ta.focus();
+    const pos = cursorAtEnd ? ta.value.length : 0;
+    ta.setSelectionRange(pos, pos);
+    ta.scrollIntoView({ block: 'nearest' });
+  }
+  runSyncNow();
+}
+
+function commitActiveBlockIfNeeded(rerender = true) {
+  if (state.editingBlockIndex === null) return;
+  const note = getActiveNote();
+  const block = state.blocks[state.editingBlockIndex];
+  const ta = state.activeInlineTextarea;
+
+  if (note && block && ta && (ta.value !== block.raw || ta.value.trim() === '')) {
+    note.content = replaceBlockInContent(note.content, block, ta.value, { removeIfEmpty: true });
+    note.updatedAt = Date.now();
+    note.updatedBy = state.user?.name || '';
+    el.markdownEditor.value = note.content;
+    scheduleSave('edited');
+  }
+
+  state.editingBlockIndex = null;
+  state.activeInlineTextarea = null;
+  state.isTyping = false;
+
+  if (rerender) {
+    renderLiveDocument(false);
+    renderSideMetadata();
+    graph?.sync(state.notes, getActiveNote(), state.onlineUsers);
+  }
+}
+
+function appendNewBlockAndEdit(initialText = '') {
+  commitActiveBlockIfNeeded(false);
+  const note = getActiveNote();
+  if (!note) return;
+
+  const trimmedEnd = (note.content || '').replace(/\s+$/, '');
+  const placeholder = initialText || 'Новый абзац';
+  note.content = trimmedEnd ? `${trimmedEnd}\n\n${placeholder}` : placeholder;
+  note.updatedAt = Date.now();
+  el.markdownEditor.value = note.content;
+
+  state.blocks = parseBlocks(note.content);
+  const lastIdx = state.blocks.length - 1;
+  state.editingBlockIndex = lastIdx;
+  renderLiveDocument(false);
+
+  const ta = state.activeInlineTextarea;
+  if (ta) {
+    ta.focus();
+    if (!initialText) {
+      ta.select();
+    } else {
+      ta.setSelectionRange(ta.value.length, ta.value.length);
+    }
+    ta.scrollIntoView({ block: 'nearest' });
+  }
+  scheduleSave('edited');
+}
+
+function wireInlineTextarea(ta, blockIdx) {
+  ta.addEventListener('input', () => {
+    autoSizeTextarea(ta);
+    const note = getActiveNote();
+    const block = state.blocks[blockIdx];
+    if (!note || !block) return;
+
+    const newVal = ta.value;
+    note.content = replaceBlockInContent(note.content, block, newVal, { removeIfEmpty: false });
+    // Keep block line range synced while user adds/removes lines inside this block
+    const lineCount = newVal.replace(/\r\n/g, '\n').split('\n').length;
+    const oldEnd = block.endLine;
+    block.raw = newVal;
+    block.endLine = block.startLine + Math.max(1, lineCount) - 1;
+    const delta = block.endLine - oldEnd;
+    if (delta !== 0) {
+      for (let k = blockIdx + 1; k < state.blocks.length; k++) {
+        state.blocks[k].startLine += delta;
+        state.blocks[k].endLine += delta;
+      }
+    }
+
+    note.updatedAt = Date.now();
+    note.updatedBy = state.user?.name || '';
+    el.markdownEditor.value = note.content;
+
+    state.isTyping = true;
+    clearTimeout(state.typingTimer);
+    state.typingTimer = setTimeout(() => {
+      state.isTyping = false;
+    }, 2200);
+
+    renderStatusBar();
+    renderTags();
+    scheduleSave('edited');
+  });
+
+  ta.addEventListener('keydown', (e) => {
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      const s = ta.selectionStart;
+      ta.setRangeText('  ', s, ta.selectionEnd, 'end');
+      ta.dispatchEvent(new Event('input'));
+      return;
+    }
+
+    if (e.key === 'Escape' || (e.key === 'Enter' && (e.ctrlKey || e.metaKey))) {
+      e.preventDefault();
+      commitActiveBlockIfNeeded(true);
+      flushPendingSave('edited');
+      return;
+    }
+
+    if (e.key === 'ArrowUp' && ta.selectionStart === 0 && ta.selectionEnd === 0 && blockIdx > 0) {
+      e.preventDefault();
+      startEditingBlock(blockIdx - 1, true);
+      return;
+    }
+
+    if (
+      e.key === 'ArrowDown' &&
+      ta.selectionStart === ta.value.length &&
+      ta.selectionEnd === ta.value.length &&
+      blockIdx < state.blocks.length - 1
+    ) {
+      e.preventDefault();
+      startEditingBlock(blockIdx + 1, false);
+    }
+  });
+}
+
+// ============================================================================
+// Rendering All Views
 // ============================================================================
 function renderAll(fromRemote = false) {
   renderFolderTree();
   renderTags();
-  renderEditor(fromRemote);
-  renderPreviewAndLinks();
+  renderHeaderInputs(fromRemote);
+  renderActiveModeContent(fromRemote);
+  renderSideMetadata();
   renderStatusBar();
   renderPresenceAndActivity();
   graph?.sync(state.notes, getActiveNote(), state.onlineUsers);
+}
+
+function renderHeaderInputs(fromRemote = false) {
+  const note = getActiveNote();
+  if (!note) {
+    el.noteTitleInput.value = '';
+    el.noteFolderInput.value = '';
+    return;
+  }
+  if (!fromRemote || document.activeElement !== el.noteTitleInput) {
+    el.noteTitleInput.value = note.title || '';
+  }
+  if (!fromRemote || document.activeElement !== el.noteFolderInput) {
+    el.noteFolderInput.value = note.folder || '';
+  }
+}
+
+function renderActiveModeContent(fromRemote = false) {
+  const note = getActiveNote();
+  if (!note) {
+    el.liveBlocksContainer.innerHTML = '';
+    el.readPreview.innerHTML = '';
+    el.markdownEditor.value = '';
+    return;
+  }
+
+  // Keep source editor synced when not actively typing in it
+  if (!fromRemote || document.activeElement !== el.markdownEditor) {
+    el.markdownEditor.value = note.content || '';
+  } else if (fromRemote && state.dirtyNoteId !== note.id && el.markdownEditor.value !== note.content) {
+    const s = el.markdownEditor.selectionStart;
+    const e = el.markdownEditor.selectionEnd;
+    el.markdownEditor.value = note.content;
+    el.markdownEditor.setSelectionRange(
+      Math.min(s, note.content.length),
+      Math.min(e, note.content.length)
+    );
+  }
+
+  if (state.viewMode === 'live') {
+    renderLiveDocument(fromRemote);
+  } else if (state.viewMode === 'read') {
+    el.readPreview.innerHTML = renderMarkdown(note.content, state.notes);
+    renderMermaidDiagrams(el.readPreview);
+  }
+}
+
+function renderSideMetadata() {
+  const note = getActiveNote();
+  if (!note) {
+    el.backlinksList.innerHTML = '';
+    el.outlineList.innerHTML = '';
+    return;
+  }
+
+  const targetLower = (note.title || '').toLowerCase();
+  const backlinks = state.notes.filter(
+    (n) =>
+      n.id !== note.id &&
+      extractWikilinks(n.content).some((l) => l.toLowerCase() === targetLower)
+  );
+  el.backlinksCount.textContent = backlinks.length;
+
+  if (backlinks.length === 0) {
+    el.backlinksList.innerHTML = '<div class="empty-muted">Нет обратных ссылок</div>';
+  } else {
+    el.backlinksList.innerHTML = backlinks
+      .map((bn) => {
+        const snippetLine =
+          bn.content
+            .split('\n')
+            .find((l) => l.toLowerCase().includes(`[[${targetLower}`)) || bn.content.slice(0, 90);
+        return `
+          <div class="backlink-card" data-note-id="${escapeHtml(bn.id)}" role="button" tabindex="0">
+            <div class="backlink-title">${escapeHtml(bn.title)}</div>
+            <div class="backlink-snippet">${escapeHtml(snippetLine.trim())}</div>
+          </div>
+        `;
+      })
+      .join('');
+  }
+
+  const headings = extractHeadings(note.content);
+  if (headings.length === 0) {
+    el.outlineList.innerHTML = '<div class="empty-muted">Нет заголовков</div>';
+  } else {
+    el.outlineList.innerHTML = headings
+      .map(
+        (h) =>
+          `<div class="outline-item outline-l${h.level}" data-heading-id="${escapeHtml(h.id)}" role="button" tabindex="0">${escapeHtml(h.text)}</div>`
+      )
+      .join('');
+  }
+}
+
+async function renderMermaidDiagrams(container) {
+  if (!window.mermaid || !container) return;
+  const blocks = container.querySelectorAll('.mermaid');
+  if (blocks.length === 0) return;
+  try {
+    await window.mermaid.run({ nodes: blocks });
+  } catch (err) {
+    console.warn('Mermaid render skipped:', err);
+  }
 }
 
 function getFilteredNotes() {
@@ -637,9 +1198,7 @@ function renderFolderTree() {
 
   const renderNode = (node) => {
     let out = '';
-    for (const note of node.notes) {
-      out += renderNoteRow(note);
-    }
+    for (const note of node.notes) out += renderNoteRow(note);
     const folders = Array.from(node.folders.values()).sort((a, b) => a.name.localeCompare(b.name, 'ru'));
     for (const folder of folders) {
       const isOpen = !state.collapsedFolders.has(folder.path) || Boolean(state.searchQuery.trim());
@@ -693,100 +1252,6 @@ function setTagFilter(tag) {
   renderTags();
 }
 
-function renderEditor(fromRemote = false) {
-  const note = getActiveNote();
-  if (!note) {
-    el.noteTitleInput.value = '';
-    el.noteFolderInput.value = '';
-    el.markdownEditor.value = '';
-    return;
-  }
-
-  if (!fromRemote || document.activeElement !== el.noteTitleInput) {
-    el.noteTitleInput.value = note.title || '';
-  }
-  if (!fromRemote || document.activeElement !== el.noteFolderInput) {
-    el.noteFolderInput.value = note.folder || '';
-  }
-  if (!fromRemote || document.activeElement !== el.markdownEditor) {
-    el.markdownEditor.value = note.content || '';
-  } else if (fromRemote && state.dirtyNoteId !== note.id && el.markdownEditor.value !== note.content) {
-    // Another teammate updated the active note while we have no unsaved draft
-    const selStart = el.markdownEditor.selectionStart;
-    const selEnd = el.markdownEditor.selectionEnd;
-    el.markdownEditor.value = note.content;
-    el.markdownEditor.setSelectionRange(
-      Math.min(selStart, note.content.length),
-      Math.min(selEnd, note.content.length)
-    );
-  }
-}
-
-async function renderMermaidDiagrams() {
-  if (!window.mermaid) return;
-  const blocks = el.markdownPreview.querySelectorAll('.mermaid');
-  if (blocks.length === 0) return;
-  try {
-    await window.mermaid.run({ nodes: blocks });
-  } catch (err) {
-    console.warn('Mermaid render skipped:', err);
-  }
-}
-
-function renderPreviewAndLinks() {
-  const note = getActiveNote();
-  if (!note) {
-    el.markdownPreview.innerHTML = '';
-    el.backlinksList.innerHTML = '';
-    el.outlineList.innerHTML = '';
-    return;
-  }
-
-  el.markdownPreview.innerHTML = renderMarkdown(note.content, state.notes);
-  renderMermaidDiagrams();
-
-  // Backlinks
-  const targetLower = (note.title || '').toLowerCase();
-  const backlinks = state.notes.filter(
-    (n) =>
-      n.id !== note.id &&
-      extractWikilinks(n.content).some((l) => l.toLowerCase() === targetLower)
-  );
-  el.backlinksCount.textContent = backlinks.length;
-
-  if (backlinks.length === 0) {
-    el.backlinksList.innerHTML = '<div class="empty-muted">Нет обратных ссылок</div>';
-  } else {
-    el.backlinksList.innerHTML = backlinks
-      .map((bn) => {
-        const snippetLine =
-          bn.content
-            .split('\n')
-            .find((l) => l.toLowerCase().includes(`[[${targetLower}`)) || bn.content.slice(0, 90);
-        return `
-          <div class="backlink-card" data-note-id="${escapeHtml(bn.id)}" role="button" tabindex="0">
-            <div class="backlink-title">${escapeHtml(bn.title)}</div>
-            <div class="backlink-snippet">${escapeHtml(snippetLine.trim())}</div>
-          </div>
-        `;
-      })
-      .join('');
-  }
-
-  // Outline
-  const headings = extractHeadings(note.content);
-  if (headings.length === 0) {
-    el.outlineList.innerHTML = '<div class="empty-muted">Нет заголовков</div>';
-  } else {
-    el.outlineList.innerHTML = headings
-      .map(
-        (h) =>
-          `<div class="outline-item outline-l${h.level}" data-heading-id="${escapeHtml(h.id)}" role="button" tabindex="0">${escapeHtml(h.text)}</div>`
-      )
-      .join('');
-  }
-}
-
 function renderStatusBar() {
   const note = getActiveNote();
   if (!note) return;
@@ -835,11 +1300,7 @@ function renderPresenceAndActivity() {
     )
     .join('');
 
-  // Collaborator banner on active note
-  const active = getActiveNote();
-  const peersHere = active
-    ? users.filter((u) => u.uid !== state.user?.uid && u.noteId === active.id)
-    : [];
+  const peersHere = getPeersOnActiveNote();
   if (peersHere.length > 0) {
     el.collabBanner.classList.remove('hidden');
     el.collabBanner.innerHTML = peersHere
@@ -852,7 +1313,6 @@ function renderPresenceAndActivity() {
     el.collabBanner.classList.add('hidden');
   }
 
-  // Right sidebar: Online roster
   if (users.length === 0) {
     el.onlineUsersList.innerHTML = '<div class="empty-muted">Никого нет онлайн</div>';
   } else {
@@ -877,7 +1337,6 @@ function renderPresenceAndActivity() {
       .join('');
   }
 
-  // Right sidebar: Activity feed
   const feed = state.activity || [];
   if (feed.length === 0) {
     el.activityFeed.innerHTML = '<div class="empty-muted">Пока нет событий</div>';
@@ -888,7 +1347,9 @@ function renderPresenceAndActivity() {
         const targetHtml = item.noteTitle
           ? ` <span class="activity-target">«${escapeHtml(item.noteTitle)}»</span>`
           : '';
-        const detailHtml = item.detail ? ` <span style="color:var(--text-muted)">${escapeHtml(item.detail)}</span>` : '';
+        const detailHtml = item.detail
+          ? ` <span style="color:var(--text-muted)">${escapeHtml(item.detail)}</span>`
+          : '';
         return `
           <div class="activity-item" data-note-id="${escapeHtml(item.noteId || '')}">
             <span class="presence-dot" style="background:${escapeHtml(item.color || '#a855f7')};margin-right:6px"></span>
@@ -902,19 +1363,25 @@ function renderPresenceAndActivity() {
 }
 
 // ============================================================================
-// View Mode, Tabs, Formatting & Modals
+// View Mode, Formatting & Modals
 // ============================================================================
 function setViewMode(mode) {
+  if (state.viewMode === 'live' && mode !== 'live') {
+    commitActiveBlockIfNeeded(false);
+  }
   state.viewMode = mode;
-  el.editorPane.classList.toggle('hidden', mode === 'preview' || mode === 'graph');
-  el.previewPane.classList.toggle('hidden', mode === 'edit' || mode === 'graph');
+
+  el.liveDocPane.classList.toggle('hidden', mode !== 'live');
+  el.sourcePane.classList.toggle('hidden', mode !== 'source');
+  el.readPane.classList.toggle('hidden', mode !== 'read');
   el.fullGraphPane.classList.toggle('hidden', mode !== 'graph');
-  el.formattingToolbar.classList.toggle('hidden', mode === 'preview' || mode === 'graph');
+  el.formattingToolbar.classList.toggle('hidden', mode === 'read' || mode === 'graph');
 
   document.querySelectorAll('.mode-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.mode === mode);
   });
 
+  renderActiveModeContent(false);
   setTimeout(() => graph?.resize(), 30);
 }
 
@@ -945,11 +1412,8 @@ function toggleRightSidebar(forceOpen = false) {
     el.mobileOverlay.classList.toggle('hidden', !open);
     if (open) setTimeout(() => graph?.resize(), 200);
   } else {
-    if (forceOpen) {
-      el.rightSidebar.classList.remove('collapsed-desktop');
-    } else {
-      el.rightSidebar.classList.toggle('collapsed-desktop');
-    }
+    if (forceOpen) el.rightSidebar.classList.remove('collapsed-desktop');
+    else el.rightSidebar.classList.toggle('collapsed-desktop');
     setTimeout(() => graph?.resize(), 40);
   }
 }
@@ -960,26 +1424,39 @@ function closeMobileSidebars() {
   el.mobileOverlay.classList.add('hidden');
 }
 
+function getActiveTextareaForToolbar() {
+  if (state.viewMode === 'source') return el.markdownEditor;
+  if (state.viewMode === 'live') {
+    if (!state.activeInlineTextarea) {
+      appendNewBlockAndEdit('');
+    }
+    return state.activeInlineTextarea;
+  }
+  return null;
+}
+
 function insertWrap(before, after) {
-  const ed = el.markdownEditor;
+  const ed = getActiveTextareaForToolbar();
+  if (!ed) return;
   const start = ed.selectionStart;
   const end = ed.selectionEnd;
   const sel = ed.value.slice(start, end) || 'текст';
   ed.setRangeText(before + sel + after, start, end, 'select');
   ed.focus();
-  onEditorInput();
+  ed.dispatchEvent(new Event('input'));
 }
 
 function insertLinePrefix(prefix) {
-  const ed = el.markdownEditor;
+  const ed = getActiveTextareaForToolbar();
+  if (!ed) return;
   const start = ed.selectionStart;
   const lineStart = ed.value.lastIndexOf('\n', start - 1) + 1;
   ed.setRangeText(prefix, lineStart, lineStart, 'end');
   ed.focus();
-  onEditorInput();
+  ed.dispatchEvent(new Event('input'));
 }
 
-function onEditorInput() {
+function onSourceEditorInput() {
   const note = getActiveNote();
   if (!note) return;
   note.content = el.markdownEditor.value;
@@ -992,7 +1469,7 @@ function onEditorInput() {
     state.isTyping = false;
   }, 2200);
 
-  renderPreviewAndLinks();
+  renderSideMetadata();
   renderStatusBar();
   renderTags();
   graph?.sync(state.notes, note, state.onlineUsers);
@@ -1012,7 +1489,7 @@ function toggleCheckbox(lineIndex) {
   note.content = lines.join('\n');
   note.updatedAt = Date.now();
   el.markdownEditor.value = note.content;
-  renderPreviewAndLinks();
+  renderActiveModeContent(false);
   renderStatusBar();
   scheduleSave('toggled_task');
 }
@@ -1031,6 +1508,7 @@ function closeConfirm() {
 }
 
 function openNewNoteModal() {
+  commitActiveBlockIfNeeded(true);
   const folders = Array.from(new Set(state.notes.map((n) => n.folder).filter(Boolean))).sort();
   el.folderSuggestions.innerHTML = folders.map((f) => `<option value="${escapeHtml(f)}"></option>`).join('');
   el.newNoteTitleInput.value = '';
@@ -1091,6 +1569,10 @@ document.querySelectorAll('.mode-btn').forEach((btn) => {
   btn.addEventListener('click', () => setViewMode(btn.dataset.mode));
 });
 
+// Toolbar actions (keep focus on active inline textarea via mousedown preventDefault)
+el.formattingToolbar.addEventListener('mousedown', (e) => {
+  if (e.target.closest('button')) e.preventDefault();
+});
 el.formattingToolbar.querySelectorAll('[data-wrap-before]').forEach((btn) => {
   btn.addEventListener('click', () => insertWrap(btn.dataset.wrapBefore, btn.dataset.wrapAfter));
 });
@@ -1098,17 +1580,109 @@ el.formattingToolbar.querySelectorAll('[data-prefix]').forEach((btn) => {
   btn.addEventListener('click', () => insertLinePrefix(btn.dataset.prefix));
 });
 el.insertTableBtn.addEventListener('click', () => {
-  insertWrap('\n| Колонка 1 | Колонка 2 |\n| :--- | :--- |\n| ', ' | Значение |\n');
+  if (state.viewMode === 'live' && !state.activeInlineTextarea) {
+    appendNewBlockAndEdit('| Колонка 1 | Колонка 2 |\n| :--- | :--- |\n| Значение 1 | Значение 2 |');
+  } else {
+    insertWrap('| Колонка 1 | Колонка 2 |\n| :--- | :--- |\n| ', ' | Значение |');
+  }
 });
 el.quickSwitcherBtn.addEventListener('click', openQuickSwitcher);
 
-el.markdownEditor.addEventListener('input', onEditorInput);
+// Live Preview Document interactions
+el.liveBlocksContainer.addEventListener('click', (e) => {
+  const finishBtn = e.target.closest('[data-finish-block]');
+  if (finishBtn) {
+    e.stopPropagation();
+    commitActiveBlockIfNeeded(true);
+    flushPendingSave('edited');
+    return;
+  }
+
+  const editBtn = e.target.closest('[data-edit-block]');
+  if (editBtn) {
+    e.stopPropagation();
+    startEditingBlock(Number(editBtn.dataset.editBlock), true);
+    return;
+  }
+
+  // Let wikilinks, tags, external links, checkboxes, and foldable summaries work directly
+  const wl = e.target.closest('[data-wikilink]');
+  if (wl) {
+    e.preventDefault();
+    e.stopPropagation();
+    openOrCreateNoteByTitle(wl.dataset.wikilink);
+    return;
+  }
+
+  const tag = e.target.closest('[data-tag]');
+  if (tag) {
+    e.stopPropagation();
+    setTagFilter(tag.dataset.tag);
+    return;
+  }
+
+  if (
+    e.target.closest('a.ext-link') ||
+    e.target.closest('input.md-checkbox') ||
+    e.target.closest('summary') ||
+    e.target.closest('textarea')
+  ) {
+    return;
+  }
+
+  const blockEl = e.target.closest('.live-block');
+  if (blockEl) {
+    const idx = Number(blockEl.dataset.blockIndex);
+    if (state.editingBlockIndex !== idx) {
+      startEditingBlock(idx, true);
+    }
+  }
+});
+
+// Clicking empty canvas outside active block commits it cleanly back to rendered Obsidian Markdown
+el.liveDocPane.addEventListener('mousedown', (e) => {
+  if (state.editingBlockIndex === null) return;
+  if (e.target.closest('.live-block.editing')) return;
+  if (e.target.closest('#appendBlockArea')) return;
+  // Delay commit slightly if clicking another block so click handler can open the new block
+  if (!e.target.closest('.live-block')) {
+    commitActiveBlockIfNeeded(true);
+    flushPendingSave('edited');
+  }
+});
+
+el.appendBlockArea.addEventListener('click', () => appendNewBlockAndEdit(''));
+
+// Checkboxes work in both Live & Read modes
+el.liveBlocksContainer.addEventListener('change', (e) => {
+  if (e.target.classList.contains('md-checkbox')) {
+    toggleCheckbox(Number(e.target.dataset.line));
+  }
+});
+el.readPreview.addEventListener('change', (e) => {
+  if (e.target.classList.contains('md-checkbox')) {
+    toggleCheckbox(Number(e.target.dataset.line));
+  }
+});
+el.readPreview.addEventListener('click', (e) => {
+  const wl = e.target.closest('[data-wikilink]');
+  if (wl) {
+    e.preventDefault();
+    openOrCreateNoteByTitle(wl.dataset.wikilink);
+    return;
+  }
+  const tag = e.target.closest('[data-tag]');
+  if (tag) setTagFilter(tag.dataset.tag);
+});
+
+// Full Markdown source editor
+el.markdownEditor.addEventListener('input', onSourceEditorInput);
 el.markdownEditor.addEventListener('keydown', (e) => {
   if (e.key === 'Tab') {
     e.preventDefault();
     const start = el.markdownEditor.selectionStart;
     el.markdownEditor.setRangeText('  ', start, el.markdownEditor.selectionEnd, 'end');
-    onEditorInput();
+    onSourceEditorInput();
   }
 });
 
@@ -1118,7 +1692,7 @@ el.noteTitleInput.addEventListener('input', () => {
   note.title = el.noteTitleInput.value;
   note.updatedAt = Date.now();
   renderFolderTree();
-  renderPreviewAndLinks();
+  renderSideMetadata();
   graph?.sync(state.notes, note, state.onlineUsers);
   scheduleSave('renamed');
 });
@@ -1155,11 +1729,8 @@ el.collapseFoldersBtn.addEventListener('click', () => {
       allFolders.add(p);
     }
   }
-  if (state.collapsedFolders.size > 0) {
-    state.collapsedFolders.clear();
-  } else {
-    state.collapsedFolders = allFolders;
-  }
+  if (state.collapsedFolders.size > 0) state.collapsedFolders.clear();
+  else state.collapsedFolders = allFolders;
   renderFolderTree();
 });
 
@@ -1180,34 +1751,12 @@ el.folderTree.addEventListener('click', (e) => {
     return;
   }
   const noteRow = e.target.closest('[data-note-id]');
-  if (noteRow) {
-    selectNote(noteRow.dataset.noteId);
-  }
+  if (noteRow) selectNote(noteRow.dataset.noteId);
 });
 
-// Delegated clicks inside Tags, Preview, Backlinks, Outline, Presence, Activity
 el.tagsList.addEventListener('click', (e) => {
   const btn = e.target.closest('[data-tag]');
   if (btn) setTagFilter(btn.dataset.tag);
-});
-
-el.markdownPreview.addEventListener('click', (e) => {
-  const wl = e.target.closest('[data-wikilink]');
-  if (wl) {
-    e.preventDefault();
-    openOrCreateNoteByTitle(wl.dataset.wikilink);
-    return;
-  }
-  const tag = e.target.closest('[data-tag]');
-  if (tag) {
-    setTagFilter(tag.dataset.tag);
-  }
-});
-
-el.markdownPreview.addEventListener('change', (e) => {
-  if (e.target.classList.contains('md-checkbox')) {
-    toggleCheckbox(Number(e.target.dataset.line));
-  }
 });
 
 el.backlinksList.addEventListener('click', (e) => {
@@ -1218,6 +1767,9 @@ el.backlinksList.addEventListener('click', (e) => {
 el.outlineList.addEventListener('click', (e) => {
   const item = e.target.closest('[data-heading-id]');
   if (!item) return;
+  if (state.viewMode === 'source' || state.viewMode === 'graph') {
+    setViewMode('live');
+  }
   const target = document.getElementById(item.dataset.headingId);
   if (target) target.scrollIntoView({ behavior: 'smooth', block: 'start' });
 });
@@ -1247,7 +1799,7 @@ el.newNoteForm.addEventListener('submit', async (e) => {
   await createNoteImmediate(title, folder);
 });
 
-// Quick switcher events
+// Quick switcher
 el.quickSwitcherModal.addEventListener('click', (e) => {
   if (e.target === el.quickSwitcherModal) el.quickSwitcherModal.classList.add('hidden');
 });
@@ -1317,6 +1869,7 @@ el.graphResetBtn.addEventListener('click', () => graph?.resetView());
 
 // Export / Import / Reset
 el.exportJsonBtn.addEventListener('click', () => {
+  commitActiveBlockIfNeeded(true);
   const blob = new Blob([JSON.stringify(state.notes, null, 2)], { type: 'application/json' });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -1328,6 +1881,7 @@ el.exportJsonBtn.addEventListener('click', () => {
 });
 
 el.exportMdBtn.addEventListener('click', () => {
+  commitActiveBlockIfNeeded(true);
   const note = getActiveNote();
   if (!note) return;
   const blob = new Blob([note.content], { type: 'text/markdown;charset=utf-8' });
@@ -1355,9 +1909,13 @@ el.importFileInput.addEventListener('change', (e) => {
       }
       const res = await api.importVault(list);
       state.notes = res.notes;
-      state.version = res.version;
+      state.version = Number(res.version || state.version);
+      state.resetEpoch = Number(res.resetEpoch || state.resetEpoch);
       state.activity = res.activity || state.activity;
+      state.lastMutationSeq = ++state.opSeq;
+      persistLocalCache();
       state.activeNoteId = state.notes[0]?.id || null;
+      state.editingBlockIndex = null;
       renderAll(false);
       showToast(`Импортировано заметок: ${state.notes.length}`);
       broadcastChannel?.postMessage({ type: 'PING_SYNC' });
@@ -1377,9 +1935,13 @@ el.resetVaultBtn.addEventListener('click', () => {
       try {
         const res = await api.resetVault();
         state.notes = res.notes;
-        state.version = res.version;
+        state.version = Number(res.version || state.version);
+        state.resetEpoch = Number(res.resetEpoch || state.resetEpoch);
         state.activity = res.activity || state.activity;
+        state.lastMutationSeq = ++state.opSeq;
+        persistLocalCache();
         state.activeNoteId = state.notes[0]?.id || null;
+        state.editingBlockIndex = null;
         renderAll(false);
         showToast('База Spirebound восстановлена');
         broadcastChannel?.postMessage({ type: 'PING_SYNC' });
@@ -1398,6 +1960,7 @@ window.addEventListener('keydown', (e) => {
     openQuickSwitcher();
   } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
     e.preventDefault();
+    commitActiveBlockIfNeeded(true);
     flushPendingSave('edited');
     showToast('Сохранено');
   } else if (e.key === 'Escape') {
@@ -1410,5 +1973,4 @@ window.addEventListener('keydown', (e) => {
 
 window.addEventListener('resize', () => graph?.resize());
 
-// Start
 initAuth();

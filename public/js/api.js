@@ -45,6 +45,12 @@ export const api = {
       body: JSON.stringify({ action: 'import', notes })
     });
   },
+  hydrateVault({ notes, version, resetEpoch }) {
+    return requestJson('/api/vault', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'hydrate', notes, version, resetEpoch })
+    });
+  },
   createNote({ title, folder, content }) {
     return requestJson('/api/notes', {
       method: 'POST',
@@ -63,10 +69,10 @@ export const api = {
       body: JSON.stringify({ id })
     });
   },
-  sync({ clientVersion, noteId, noteTitle, isTyping, cursorLine }) {
+  sync({ clientVersion, clientEpoch, noteId, noteTitle, isTyping, cursorLine }) {
     return requestJson('/api/sync', {
       method: 'POST',
-      body: JSON.stringify({ clientVersion, noteId, noteTitle, isTyping, cursorLine })
+      body: JSON.stringify({ clientVersion, clientEpoch, noteId, noteTitle, isTyping, cursorLine })
     });
   }
 };

@@ -4,6 +4,7 @@ import {
   getOnlineUsers,
   getStorageMode,
   getVaultData,
+  hydrateEphemeralStore,
   importVaultNotes,
   resetVaultToSeed
 } from './_lib/store.js';
@@ -22,6 +23,7 @@ export default async function handler(req, res) {
       return sendJson(res, 200, {
         vaultName: 'Spirebound',
         version: vault.version,
+        resetEpoch: vault.resetEpoch,
         notes: vault.notes,
         onlineUsers,
         activity,
@@ -36,6 +38,7 @@ export default async function handler(req, res) {
         const { vault, activity } = await resetVaultToSeed(session);
         return sendJson(res, 200, {
           version: vault.version,
+          resetEpoch: vault.resetEpoch,
           notes: vault.notes,
           activity,
           storageMode: getStorageMode()
@@ -46,8 +49,23 @@ export default async function handler(req, res) {
         const { vault, activity } = await importVaultNotes(session, body.notes);
         return sendJson(res, 200, {
           version: vault.version,
+          resetEpoch: vault.resetEpoch,
           notes: vault.notes,
           activity,
+          storageMode: getStorageMode()
+        });
+      }
+
+      // Self-heal cold serverless instances when running without Redis
+      if (body.action === 'hydrate' && Array.isArray(body.notes) && body.notes.length > 0) {
+        const vault = await hydrateEphemeralStore(
+          body.notes,
+          Number(body.version || 1),
+          Number(body.resetEpoch || 1)
+        );
+        return sendJson(res, 200, {
+          version: vault.version,
+          resetEpoch: vault.resetEpoch,
           storageMode: getStorageMode()
         });
       }

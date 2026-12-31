@@ -60,7 +60,6 @@ export function extractWikilinks(content) {
   let match;
   while ((match = regex.exec(cleaned)) !== null) {
     const raw = match[1].trim();
-    // Handle [[Note|Alias]], [[Note\|Alias]], [[Note#Heading]]
     const target = raw.split(/\\?\||#/)[0].trim();
     if (target && !links.includes(target)) links.push(target);
   }
@@ -117,7 +116,6 @@ export function extractHeadings(content) {
 function renderInline(text, noteTitleSet) {
   let html = escapeHtml(text);
 
-  // Protect inline code spans first
   const codeTokens = [];
   html = html.replace(/`([^`]+)`/g, (_, code) => {
     const idx = codeTokens.length;
@@ -125,13 +123,11 @@ function renderInline(text, noteTitleSet) {
     return `\u0000CODE${idx}\u0000`;
   });
 
-  // External Markdown links [label](https://...)
   html = html.replace(
     /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
     '<a class="ext-link" href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
   );
 
-  // Wikilinks [[Note]], [[Note|Alias]], [[Note#Heading]]
   html = html.replace(/\[\[([^\[\]]+)\]\]/g, (_, rawInner) => {
     const parts = rawInner.split(/\\?\|/);
     const targetAndHash = parts[0].trim();
@@ -143,23 +139,17 @@ function renderInline(text, noteTitleSet) {
     return `<a href="#" class="${cls}" data-wikilink="${escapeHtml(cleanTarget)}">${escapeHtml(display)}</a>`;
   });
 
-  // Highlights ==text==
   html = html.replace(/==([^=]+)==/g, '<mark>$1</mark>');
-
-  // Bold, Italic, Strike
   html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
   html = html.replace(/\*([^*]+)\*/g, '<em>$1</em>');
   html = html.replace(/~~([^~]+)~~/g, '<del>$1</del>');
 
-  // Inline #tags
   html = html.replace(/(^|\s)(#[а-яА-ЯёЁa-zA-Z0-9_/-]+)/g, (full, space, tag) => {
     if (!/[а-яА-ЯёЁa-zA-Z]/.test(tag)) return full;
     return `${space}<span class="tag-pill" data-tag="${escapeHtml(tag.toLowerCase())}">${tag}</span>`;
   });
 
-  // Restore inline code
   html = html.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeTokens[Number(idx)]);
-
   return html;
 }
 
@@ -208,63 +198,81 @@ function splitTableCells(line) {
   return cells;
 }
 
-export function renderMarkdown(content, notes = []) {
-  const noteTitleSet = new Set(notes.map((n) => (n.title || '').toLowerCase()));
-  const { frontmatter, body, bodyStartLine } = splitFrontmatter(content);
-  const lines = body.split('\n');
+function isListLine(line) {
+  return /^\s*([-*]|\d+\.)\s+/.test(line);
+}
 
-  let html = renderFrontmatterCard(frontmatter);
+/**
+ * Splits a Markdown document into lossless line-indexed blocks for single-pane Live Preview.
+ * Every block knows its exact [startLine, endLine] (0-indexed inclusive) in the full document.
+ */
+export function parseBlocks(content) {
+  const normalized = (content || '').replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+  const blocks = [];
   let i = 0;
-  let inUl = false;
-  let inOl = false;
 
-  const closeLists = () => {
-    if (inUl) {
-      html += '</ul>';
-      inUl = false;
+  // Frontmatter at very start
+  if (lines[0] === '---') {
+    let closeIdx = -1;
+    for (let k = 1; k < lines.length; k++) {
+      if (lines[k] === '---') {
+        closeIdx = k;
+        break;
+      }
     }
-    if (inOl) {
-      html += '</ol>';
-      inOl = false;
+    if (closeIdx !== -1) {
+      blocks.push({
+        index: blocks.length,
+        type: 'frontmatter',
+        startLine: 0,
+        endLine: closeIdx,
+        raw: lines.slice(0, closeIdx + 1).join('\n')
+      });
+      i = closeIdx + 1;
     }
-  };
+  }
 
   while (i < lines.length) {
     const line = lines[i];
     const trimmed = line.trim();
-    const absLineIndex = bodyStartLine + i;
 
-    // Fenced code block (including Mermaid)
-    const fenceMatch = trimmed.match(/^(`{3,})(.*)$/);
-    if (fenceMatch) {
-      closeLists();
-      const fenceLen = fenceMatch[1].length;
-      const lang = fenceMatch[2].trim().toLowerCase();
-      const buf = [];
+    if (!trimmed) {
       i++;
-      while (i < lines.length && !lines[i].trim().startsWith('`'.repeat(fenceLen))) {
-        buf.push(lines[i]);
-        i++;
-      }
-      i++; // skip closing fence
-      if (lang === 'mermaid') {
-        html += `<div class="mermaid-block"><div class="mermaid">${escapeHtml(buf.join('\n'))}</div></div>`;
-      } else {
-        html += `<pre><code class="lang-${escapeHtml(lang || 'text')}">${escapeHtml(buf.join('\n'))}</code></pre>`;
-      }
       continue;
     }
 
-    if (!trimmed) {
-      closeLists();
+    // Fenced code or Mermaid
+    const fenceMatch = trimmed.match(/^(`{3,})(.*)$/);
+    if (fenceMatch) {
+      const start = i;
+      const fence = '`'.repeat(fenceMatch[1].length);
+      const lang = fenceMatch[2].trim().toLowerCase();
       i++;
+      while (i < lines.length && !lines[i].trim().startsWith(fence)) {
+        i++;
+      }
+      const end = i < lines.length ? i : lines.length - 1;
+      if (i < lines.length) i++;
+      blocks.push({
+        index: blocks.length,
+        type: lang === 'mermaid' ? 'mermaid' : 'code',
+        startLine: start,
+        endLine: end,
+        raw: lines.slice(start, end + 1).join('\n')
+      });
       continue;
     }
 
     // Horizontal rule
     if (/^---+$/.test(trimmed)) {
-      closeLists();
-      html += '<hr />';
+      blocks.push({
+        index: blocks.length,
+        type: 'hr',
+        startLine: i,
+        endLine: i,
+        raw: line
+      });
       i++;
       continue;
     }
@@ -272,122 +280,267 @@ export function renderMarkdown(content, notes = []) {
     // Heading
     const headingMatch = line.match(/^(#{1,3})\s+(.+)$/);
     if (headingMatch) {
-      closeLists();
-      const lvl = headingMatch[1].length;
-      html += `<h${lvl} id="heading-${absLineIndex}">${renderInline(headingMatch[2], noteTitleSet)}</h${lvl}>`;
+      blocks.push({
+        index: blocks.length,
+        type: `h${headingMatch[1].length}`,
+        startLine: i,
+        endLine: i,
+        raw: line
+      });
       i++;
       continue;
     }
 
     // Markdown Table
     if (line.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
-      closeLists();
-      const headers = splitTableCells(line);
-      i += 2; // skip header + separator
-      const rows = [];
+      const start = i;
+      i += 2;
       while (i < lines.length && lines[i].trim() && lines[i].includes('|')) {
-        rows.push(splitTableCells(lines[i]));
         i++;
       }
-      const headHtml = headers.map((h) => `<th>${renderInline(h, noteTitleSet)}</th>`).join('');
-      const bodyHtml = rows
-        .map(
-          (row) =>
-            `<tr>${headers.map((_, idx) => `<td>${renderInline(row[idx] || '', noteTitleSet)}</td>`).join('')}</tr>`
-        )
-        .join('');
-      html += `<div class="md-table-wrap"><table><thead><tr>${headHtml}</tr></thead><tbody>${bodyHtml}</tbody></table></div>`;
+      const end = i - 1;
+      blocks.push({
+        index: blocks.length,
+        type: 'table',
+        startLine: start,
+        endLine: end,
+        raw: lines.slice(start, end + 1).join('\n')
+      });
       continue;
     }
 
-    // Obsidian Callout (> [!type][-+] Optional Title) or Blockquote
+    // Callout / Blockquote
     if (trimmed.startsWith('>')) {
-      closeLists();
-      const quoteLines = [];
+      const start = i;
       while (i < lines.length && lines[i].trim().startsWith('>')) {
-        quoteLines.push(lines[i].trim().replace(/^>\s?/, ''));
         i++;
       }
-      const calloutMatch = quoteLines[0].match(/^\[!([a-zA-Z0-9_-]+)\]([+-])?\s*(.*)$/);
-      if (calloutMatch) {
-        const type = calloutMatch[1].toLowerCase();
-        const fold = calloutMatch[2] || '';
-        const title = calloutMatch[3] || type.toUpperCase();
-        const innerLines = quoteLines.slice(1);
-        const innerHtml = innerLines
-          .map((l) => (l.trim().startsWith('- ') ? `<p>• ${renderInline(l.trim().slice(2), noteTitleSet)}</p>` : `<p>${renderInline(l, noteTitleSet)}</p>`))
-          .join('');
-        if (fold) {
-          const openAttr = fold === '+' ? ' open' : '';
-          html += `<details class="callout callout-${escapeHtml(type)}"${openAttr}><summary class="callout-title">${renderInline(title, noteTitleSet)}</summary><div class="callout-body">${innerHtml}</div></details>`;
+      const end = i - 1;
+      blocks.push({
+        index: blocks.length,
+        type: 'quote',
+        startLine: start,
+        endLine: end,
+        raw: lines.slice(start, end + 1).join('\n')
+      });
+      continue;
+    }
+
+    // List / Checklist block
+    if (isListLine(line)) {
+      const start = i;
+      i++;
+      while (i < lines.length && lines[i].trim()) {
+        if (isListLine(lines[i]) || /^\s{2,}\S/.test(lines[i])) {
+          i++;
         } else {
-          html += `<div class="callout callout-${escapeHtml(type)}"><div class="callout-title">${renderInline(title, noteTitleSet)}</div><div class="callout-body">${innerHtml}</div></div>`;
+          break;
         }
-      } else {
-        const bodyHtml = quoteLines.map((l) => `<p>${renderInline(l, noteTitleSet)}</p>`).join('');
-        html += `<blockquote>${bodyHtml}</blockquote>`;
       }
-      continue;
-    }
-
-    // Task checkbox
-    const taskMatch = line.match(/^\s*[-*]\s+\[([ xX])\]\s+(.*)$/);
-    if (taskMatch) {
-      if (inOl) {
-        html += '</ol>';
-        inOl = false;
-      }
-      if (!inUl) {
-        html += '<ul>';
-        inUl = true;
-      }
-      const checked = taskMatch[1].toLowerCase() === 'x';
-      html += `<li class="task-item">
-        <input type="checkbox" class="md-checkbox" data-line="${absLineIndex}" ${checked ? 'checked' : ''} />
-        <span class="${checked ? 'task-done' : ''}">${renderInline(taskMatch[2], noteTitleSet)}</span>
-      </li>`;
-      i++;
-      continue;
-    }
-
-    // Unordered list
-    const ulMatch = line.match(/^\s*[-*]\s+(.*)$/);
-    if (ulMatch) {
-      if (inOl) {
-        html += '</ol>';
-        inOl = false;
-      }
-      if (!inUl) {
-        html += '<ul>';
-        inUl = true;
-      }
-      html += `<li>${renderInline(ulMatch[1], noteTitleSet)}</li>`;
-      i++;
-      continue;
-    }
-
-    // Ordered list
-    const olMatch = line.match(/^\s*\d+\.\s+(.*)$/);
-    if (olMatch) {
-      if (inUl) {
-        html += '</ul>';
-        inUl = false;
-      }
-      if (!inOl) {
-        html += '<ol>';
-        inOl = true;
-      }
-      html += `<li>${renderInline(olMatch[1], noteTitleSet)}</li>`;
-      i++;
+      const end = i - 1;
+      blocks.push({
+        index: blocks.length,
+        type: 'list',
+        startLine: start,
+        endLine: end,
+        raw: lines.slice(start, end + 1).join('\n')
+      });
       continue;
     }
 
     // Normal paragraph
-    closeLists();
-    html += `<p>${renderInline(line, noteTitleSet)}</p>`;
+    const start = i;
     i++;
+    while (i < lines.length) {
+      const cur = lines[i];
+      const t = cur.trim();
+      if (
+        !t ||
+        t.startsWith('```') ||
+        /^---+$/.test(t) ||
+        /^#{1,3}\s+/.test(cur) ||
+        t.startsWith('>') ||
+        isListLine(cur) ||
+        (cur.includes('|') && i + 1 < lines.length && isTableSeparator(lines[i + 1]))
+      ) {
+        break;
+      }
+      i++;
+    }
+    const end = i - 1;
+    blocks.push({
+      index: blocks.length,
+      type: 'paragraph',
+      startLine: start,
+      endLine: end,
+      raw: lines.slice(start, end + 1).join('\n')
+    });
   }
 
-  closeLists();
-  return html || '<p class="empty-muted">Пустая заметка. Начните печатать слева...</p>';
+  return blocks;
+}
+
+/**
+ * Replaces the lines of a single block in the full document losslessly.
+ * Set removeIfEmpty=true only when committing/closing the block editor so clearing
+ * text mid-keystroke never shifts or overwrites adjacent blocks.
+ */
+export function replaceBlockInContent(content, block, newRaw, { removeIfEmpty = false } = {}) {
+  const normalized = (content || '').replace(/\r\n/g, '\n');
+  const lines = normalized.split('\n');
+  const replacement = newRaw.replace(/\r\n/g, '\n').split('\n');
+  const deleteCount = block.endLine - block.startLine + 1;
+
+  if (removeIfEmpty && newRaw.trim() === '') {
+    lines.splice(block.startLine, deleteCount);
+    if (lines[block.startLine] === '' && lines[block.startLine - 1] === '') {
+      lines.splice(block.startLine, 1);
+    }
+    return lines.join('\n');
+  }
+
+  lines.splice(block.startLine, deleteCount, ...replacement);
+  return lines.join('\n');
+}
+
+export function renderBlockHtml(block, noteTitleSet) {
+  if (block.type === 'frontmatter') {
+    const { frontmatter } = splitFrontmatter(block.raw + '\n');
+    return renderFrontmatterCard(frontmatter) || '<div class="fm-card"><span class="fm-key">Свойства (YAML)</span></div>';
+  }
+
+  const lines = block.raw.split('\n');
+
+  if (block.type === 'hr') {
+    return '<hr />';
+  }
+
+  if (block.type === 'h1' || block.type === 'h2' || block.type === 'h3') {
+    const lvl = Number(block.type[1]);
+    const text = lines[0].replace(/^#{1,3}\s+/, '');
+    return `<h${lvl} id="heading-${block.startLine}">${renderInline(text, noteTitleSet)}</h${lvl}>`;
+  }
+
+  if (block.type === 'code' || block.type === 'mermaid') {
+    const first = lines[0].trim();
+    const lang = first.replace(/^`+/, '').trim().toLowerCase();
+    const hasClose = lines.length > 1 && lines[lines.length - 1].trim().startsWith('```');
+    const bodyLines = lines.slice(1, hasClose ? -1 : undefined);
+    if (block.type === 'mermaid' || lang === 'mermaid') {
+      return `<div class="mermaid-block"><div class="mermaid">${escapeHtml(bodyLines.join('\n'))}</div></div>`;
+    }
+    return `<pre><code class="lang-${escapeHtml(lang || 'text')}">${escapeHtml(bodyLines.join('\n'))}</code></pre>`;
+  }
+
+  if (block.type === 'table') {
+    const headers = splitTableCells(lines[0]);
+    const rows = lines.slice(2).map(splitTableCells);
+    const headHtml = headers.map((h) => `<th>${renderInline(h, noteTitleSet)}</th>`).join('');
+    const bodyHtml = rows
+      .map(
+        (row) =>
+          `<tr>${headers.map((_, idx) => `<td>${renderInline(row[idx] || '', noteTitleSet)}</td>`).join('')}</tr>`
+      )
+      .join('');
+    return `<div class="md-table-wrap"><table><thead><tr>${headHtml}</tr></thead><tbody>${bodyHtml}</tbody></table></div>`;
+  }
+
+  if (block.type === 'quote') {
+    const quoteLines = lines.map((l) => l.trim().replace(/^>\s?/, ''));
+    const calloutMatch = quoteLines[0].match(/^\[!([a-zA-Z0-9_-]+)\]([+-])?\s*(.*)$/);
+    if (calloutMatch) {
+      const type = calloutMatch[1].toLowerCase();
+      const fold = calloutMatch[2] || '';
+      const title = calloutMatch[3] || type.toUpperCase();
+      const innerHtml = quoteLines
+        .slice(1)
+        .map((l) =>
+          l.trim().startsWith('- ')
+            ? `<p>• ${renderInline(l.trim().slice(2), noteTitleSet)}</p>`
+            : `<p>${renderInline(l, noteTitleSet)}</p>`
+        )
+        .join('');
+      if (fold) {
+        const openAttr = fold === '+' ? ' open' : '';
+        return `<details class="callout callout-${escapeHtml(type)}"${openAttr}><summary class="callout-title">${renderInline(title, noteTitleSet)}</summary><div class="callout-body">${innerHtml}</div></details>`;
+      }
+      return `<div class="callout callout-${escapeHtml(type)}"><div class="callout-title">${renderInline(title, noteTitleSet)}</div><div class="callout-body">${innerHtml}</div></div>`;
+    }
+    return `<blockquote>${quoteLines.map((l) => `<p>${renderInline(l, noteTitleSet)}</p>`).join('')}</blockquote>`;
+  }
+
+  if (block.type === 'list') {
+    let html = '';
+    let inUl = false;
+    let inOl = false;
+    lines.forEach((line, relIdx) => {
+      const absLine = block.startLine + relIdx;
+      const taskMatch = line.match(/^(\s*)[-*]\s+\[([ xX])\]\s+(.*)$/);
+      if (taskMatch) {
+        if (inOl) {
+          html += '</ol>';
+          inOl = false;
+        }
+        if (!inUl) {
+          html += '<ul>';
+          inUl = true;
+        }
+        const checked = taskMatch[2].toLowerCase() === 'x';
+        const indentPx = Math.min(48, Math.floor(taskMatch[1].length / 2) * 18);
+        html += `<li class="task-item" style="padding-left:${indentPx}px">
+          <input type="checkbox" class="md-checkbox" data-line="${absLine}" ${checked ? 'checked' : ''} />
+          <span class="${checked ? 'task-done' : ''}">${renderInline(taskMatch[3], noteTitleSet)}</span>
+        </li>`;
+        return;
+      }
+
+      const ulMatch = line.match(/^(\s*)[-*]\s+(.*)$/);
+      if (ulMatch) {
+        if (inOl) {
+          html += '</ol>';
+          inOl = false;
+        }
+        if (!inUl) {
+          html += '<ul>';
+          inUl = true;
+        }
+        const indentPx = Math.min(48, Math.floor(ulMatch[1].length / 2) * 18);
+        html += `<li style="margin-left:${indentPx}px">${renderInline(ulMatch[2], noteTitleSet)}</li>`;
+        return;
+      }
+
+      const olMatch = line.match(/^(\s*)\d+\.\s+(.*)$/);
+      if (olMatch) {
+        if (inUl) {
+          html += '</ul>';
+          inUl = false;
+        }
+        if (!inOl) {
+          html += '<ol>';
+          inOl = true;
+        }
+        const indentPx = Math.min(48, Math.floor(olMatch[1].length / 2) * 18);
+        html += `<li style="margin-left:${indentPx}px">${renderInline(olMatch[2], noteTitleSet)}</li>`;
+        return;
+      }
+
+      if (line.trim()) {
+        html += `<div class="list-cont">${renderInline(line.trim(), noteTitleSet)}</div>`;
+      }
+    });
+    if (inUl) html += '</ul>';
+    if (inOl) html += '</ol>';
+    return html;
+  }
+
+  return `<p>${lines.map((l) => renderInline(l, noteTitleSet)).join('<br />')}</p>`;
+}
+
+export function renderMarkdown(content, notes = []) {
+  const noteTitleSet = new Set(notes.map((n) => (n.title || '').toLowerCase()));
+  const blocks = parseBlocks(content);
+  if (blocks.length === 0) {
+    return '<p class="empty-muted">Пустая заметка. Нажмите, чтобы начать писать...</p>';
+  }
+  return blocks.map((b) => renderBlockHtml(b, noteTitleSet)).join('\n');
 }
