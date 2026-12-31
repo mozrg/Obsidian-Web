@@ -1,5 +1,7 @@
-import { readJsonBody, requireAuth, sendJson } from './_lib/auth.js';
+import { getSessionFromRequest } from './_lib/auth.js';
 import { getVaultData } from './_lib/store.js';
+
+export const maxDuration = 120;
 
 const GEMINI_INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1/interactions';
 
@@ -46,11 +48,26 @@ const EDIT_CAPABILITY_INSTRUCTION = `
 3. Никогда не говори, что правка уже применена — пользователь увидит карточку с diff и нажмёт «Применить».
 4. Если пользователь просто общается или задаёт вопрос без просьбы что-то менять/записывать в заметки — НЕ добавляй блоки spirebound-edit.`;
 
-function resolveApiKey(req) {
+function jsonResponse(status, data) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-cache, no-store, no-transform, max-age=0'
+    }
+  });
+}
+
+function authenticateWebRequest(request) {
+  const cookie = request.headers.get('cookie') || '';
+  return getSessionFromRequest({ headers: { cookie } });
+}
+
+function resolveApiKey(request) {
   const envKey = (process.env.GEMINI_API_KEY || '').trim();
   if (envKey) return { key: envKey, source: 'env' };
 
-  const headerKey = (req.headers?.['x-gemini-key'] || '').toString().trim();
+  const headerKey = (request.headers.get('x-gemini-key') || '').trim();
   if (headerKey) return { key: headerKey, source: 'session' };
 
   return { key: '', source: 'none' };
@@ -80,7 +97,15 @@ function extractInteractionOutputs(data) {
   };
 }
 
-function buildFullVaultContext({ vaultNotes, vaultVersion, activeNoteId, activeNoteTitle, activeNoteContent, includePrompts, includeUnsaved }) {
+function buildFullVaultContext({
+  vaultNotes,
+  vaultVersion,
+  activeNoteId,
+  activeNoteTitle,
+  activeNoteContent,
+  includePrompts,
+  includeUnsaved
+}) {
   let matchedActive = false;
   const merged = (vaultNotes || []).map((n) => {
     const isMatch =
@@ -101,7 +126,13 @@ function buildFullVaultContext({ vaultNotes, vaultVersion, activeNoteId, activeN
     return n;
   });
 
-  if (!matchedActive && includeUnsaved && activeNoteTitle && typeof activeNoteContent === 'string' && activeNoteContent.length > 0) {
+  if (
+    !matchedActive &&
+    includeUnsaved &&
+    activeNoteTitle &&
+    typeof activeNoteContent === 'string' &&
+    activeNoteContent.length > 0
+  ) {
     merged.push({
       id: activeNoteId || '__unsaved_open__',
       title: activeNoteTitle,
@@ -112,7 +143,10 @@ function buildFullVaultContext({ vaultNotes, vaultVersion, activeNoteId, activeN
   }
 
   const filtered = merged.filter((n) => {
-    if (!includePrompts && (n.folder === 'Промпты' || String(n.folder || '').startsWith('Промпты/'))) {
+    if (
+      !includePrompts &&
+      (n.folder === 'Промпты' || String(n.folder || '').startsWith('Промпты/'))
+    ) {
       return false;
     }
     return true;
@@ -133,9 +167,10 @@ function buildFullVaultContext({ vaultNotes, vaultVersion, activeNoteId, activeN
   const sections = [];
   let usedChars = 0;
 
-  // Reserve room for active note first if present
   const activeNote = ordered.find((n) => n._isActive);
-  const activeReserve = activeNote ? Math.min(MAX_SINGLE_NOTE_CHARS, (activeNote.content || '').length + 200) : 0;
+  const activeReserve = activeNote
+    ? Math.min(MAX_SINGLE_NOTE_CHARS, (activeNote.content || '').length + 200)
+    : 0;
   const nonActiveBudget = Math.max(40_000, MAX_FULL_VAULT_CHARS - activeReserve);
 
   for (const n of ordered) {
@@ -177,16 +212,10 @@ function buildHistoryTranscript(history, userName) {
   return `[Предыдущие сообщения диалога]\n${transcript}\n[Конец истории]`;
 }
 
-function writeSse(res, obj) {
-  if (!res.writableEnded) {
-    res.write(`data: ${JSON.stringify(obj)}\n\n`);
-  }
-}
-
-async function handleStreamingChat(req, res, session, body, key) {
+function handleStreamingChat(request, session, body, key) {
   const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
   if (!prompt) {
-    return sendJson(res, 400, { error: 'Введите сообщение' });
+    return jsonResponse(400, { error: 'Введите сообщение' });
   }
 
   const model = ALLOWED_TEXT_MODELS.has(body.model) ? body.model : 'gemini-3.5-flash-lite';
@@ -195,7 +224,6 @@ async function handleStreamingChat(req, res, session, body, key) {
       ? body.previousInteractionId.trim()
       : null;
 
-  // Backwards-compatible scope resolution: defaults to 'all' (full site!)
   let contextScope = ALLOWED_SCOPES.has(body.contextScope) ? body.contextScope : null;
   if (!contextScope) {
     contextScope = body.includeNoteContext === false ? 'none' : 'all';
@@ -218,265 +246,306 @@ async function handleStreamingChat(req, res, session, body, key) {
   const thinkingLevel =
     model === 'gemini-3.5-flash-lite' || model === 'gemini-3.1-flash-lite' ? 'minimal' : 'low';
 
-  // Start SSE stream immediately so Vercel never triggers a 10s TTFB 504 timeout
-  res.statusCode = 200;
-  res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
-  res.setHeader('Cache-Control', 'no-cache, no-transform');
-  res.setHeader('Connection', 'keep-alive');
-  res.setHeader('X-Accel-Buffering', 'no');
-  res.flushHeaders?.();
-
-  let vault = null;
-  let contextNotesCount = 0;
-
-  if (contextScope === 'all') {
-    writeSse(res, { type: 'status', text: 'Читаю все заметки сайта...' });
-    try {
-      vault = await getVaultData();
-    } catch (err) {
-      console.error('/api/ai getVaultData error:', err);
-      vault = null;
-    }
-  } else {
-    writeSse(res, { type: 'status', text: 'Подключение к Gemini...' });
-  }
-
-  const currentVaultVersion = vault ? Number(vault.version || 1) : null;
-  const currentContextKey = `${contextScope}:${includePrompts ? '1' : '0'}`;
-
-  const composeFullInput = (includeHistory) => {
-    const parts = [];
-    if (contextScope === 'all' && vault?.notes?.length) {
-      const built = buildFullVaultContext({
-        vaultNotes: vault.notes,
-        vaultVersion: currentVaultVersion,
-        activeNoteId: noteId,
-        activeNoteTitle: noteTitle,
-        activeNoteContent: noteContent,
-        includePrompts,
-        includeUnsaved
-      });
-      contextNotesCount = built.notesCount;
-      parts.push(built.text);
-    } else if (contextScope === 'note' && noteContent) {
-      contextNotesCount = 1;
-      parts.push(buildSingleNoteContext({ noteTitle, noteContent }));
-    }
-
-    if (includeHistory) {
-      const hist = buildHistoryTranscript(body.history, session.name);
-      if (hist) parts.push(hist);
-    }
-
-    parts.push(`Сообщение (${session.name || 'Пользователь'}):\n${prompt}`);
-    return parts.join('\n\n');
-  };
-
-  let inputText;
-  if (prevId) {
-    // Stateful continuation: only re-send full vault if vault version or scope changed!
-    const scopeChanged = prevContextKey && prevContextKey !== currentContextKey;
-    const vaultChanged =
-      contextScope === 'all' &&
-      currentVaultVersion !== null &&
-      prevContextVersion !== currentVaultVersion;
-
-    if (scopeChanged || vaultChanged) {
-      inputText = composeFullInput(false);
-    } else if (contextScope === 'all') {
-      const total = vault?.notes
-        ? vault.notes.filter((n) => includePrompts || n.folder !== 'Промпты').length
-        : 0;
-      contextNotesCount = total;
-      const openNotePatch =
-        includeUnsaved && noteTitle && noteContent
-          ? `[Актуальная открытая заметка «${noteTitle}»]\n${noteContent.slice(0, 12_000)}\n\n---\n`
-          : noteTitle
-            ? `[Сейчас открыта заметка: «${noteTitle}»]\n\n`
-            : '';
-      inputText = `${openNotePatch}${prompt}`;
-    } else if (contextScope === 'note' && noteContent) {
-      contextNotesCount = 1;
-      inputText = `${buildSingleNoteContext({ noteTitle, noteContent })}\n\n---\n${prompt}`;
-    } else {
-      inputText = prompt;
-    }
-  } else {
-    inputText = composeFullInput(true);
-  }
-
-  writeSse(res, {
-    type: 'status',
-    text:
-      contextScope === 'all' && contextNotesCount > 0
-        ? `Анализирую базу (${contextNotesCount} зам.)...`
-        : 'Подключение к Gemini...'
-  });
-
-  const payload = {
-    model,
-    system_instruction: systemInstruction,
-    input: inputText,
-    stream: true,
-    store: true,
-    generation_config: {
-      thinking_level: thinkingLevel
-    }
-  };
-  if (prevId) {
-    payload.previous_interaction_id = prevId;
-  }
-
+  const encoder = new TextEncoder();
   const upstreamAbort = new AbortController();
-  const onClientClose = () => {
-    if (!res.writableEnded) upstreamAbort.abort();
-  };
-  // IMPORTANT: listen on res 'close' (NOT req 'close'!) because in Node 18+/22+
-  // req emits 'close' as soon as the POST body is read, which would prematurely abort upstream!
-  res.on?.('close', onClientClose);
+  let closed = false;
+  let heartbeat = null;
 
-  // Keep Vercel/proxy SSE stream warm while waiting for model thinking
-  const heartbeat = setInterval(() => {
-    if (!res.writableEnded) {
-      res.write(': ping\n\n');
-    }
-  }, 2500);
+  const onReqAbort = () => upstreamAbort.abort();
+  request.signal?.addEventListener('abort', onReqAbort, { once: true });
 
-  const cleanup = () => {
-    clearInterval(heartbeat);
-    res.off?.('close', onClientClose);
-  };
-
-  const callUpstream = async (reqPayload) =>
-    fetch(GEMINI_INTERACTIONS_URL, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-goog-api-key': key
-      },
-      body: JSON.stringify(reqPayload),
-      signal: upstreamAbort.signal
-    });
-
-  let upstream;
-  try {
-    upstream = await callUpstream(payload);
-
-    // If previous_interaction_id expired or mismatched model, automatically retry stateless with full vault + history!
-    if (!upstream.ok && prevId) {
-      const fallbackPayload = {
-        ...payload,
-        input: composeFullInput(true)
+  const stream = new ReadableStream({
+    async start(controller) {
+      const enqueueRaw = (str) => {
+        if (closed) return;
+        try {
+          controller.enqueue(encoder.encode(str));
+        } catch {
+          closed = true;
+        }
       };
-      delete fallbackPayload.previous_interaction_id;
-      upstream = await callUpstream(fallbackPayload);
-    }
-  } catch (fetchErr) {
-    cleanup();
-    if (fetchErr?.name === 'AbortError') {
-      if (!res.writableEnded) res.end();
-      return;
-    }
-    writeSse(res, { type: 'error', error: 'Не удалось связаться с Google AI Studio' });
-    if (!res.writableEnded) res.end();
-    return;
-  }
+      const sendEvent = (obj) => enqueueRaw(`data: ${JSON.stringify(obj)}\n\n`);
+      const finish = () => {
+        if (heartbeat) {
+          clearInterval(heartbeat);
+          heartbeat = null;
+        }
+        request.signal?.removeEventListener('abort', onReqAbort);
+        if (!closed) {
+          closed = true;
+          try {
+            controller.close();
+          } catch {
+            // already closed
+          }
+        }
+      };
 
-  if (!upstream.ok || !upstream.body) {
-    cleanup();
-    const errRaw = await upstream.text().catch(() => '');
-    let msg = `Ошибка Google AI Studio (HTTP ${upstream.status})`;
-    try {
-      const parsed = JSON.parse(errRaw);
-      msg = parsed?.error?.message || parsed?.message || msg;
-    } catch {
-      if (errRaw) msg = errRaw.slice(0, 240);
-    }
-    writeSse(res, { type: 'error', error: msg });
-    if (!res.writableEnded) res.end();
-    return;
-  }
+      try {
+        let vault = null;
+        let contextNotesCount = 0;
 
-  const reader = upstream.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let interactionId = null;
+        if (contextScope === 'all') {
+          sendEvent({ type: 'status', text: 'Читаю все заметки сайта...' });
+          try {
+            vault = await getVaultData();
+          } catch (err) {
+            console.error('/api/ai getVaultData error:', err);
+            vault = null;
+          }
+        } else {
+          sendEvent({ type: 'status', text: 'Подключение к Gemini...' });
+        }
 
-  const processLine = (rawLine) => {
-    const line = rawLine.trim();
-    if (!line.startsWith('data:')) return;
-    const dataStr = line.slice(5).trim();
-    if (!dataStr || dataStr === '[DONE]') return;
+        const currentVaultVersion = vault ? Number(vault.version || 1) : null;
+        const currentContextKey = `${contextScope}:${includePrompts ? '1' : '0'}`;
 
-    let ev;
-    try {
-      ev = JSON.parse(dataStr);
-    } catch {
-      return;
-    }
+        const composeFullInput = (includeHistory) => {
+          const parts = [];
+          if (contextScope === 'all' && vault?.notes?.length) {
+            const built = buildFullVaultContext({
+              vaultNotes: vault.notes,
+              vaultVersion: currentVaultVersion,
+              activeNoteId: noteId,
+              activeNoteTitle: noteTitle,
+              activeNoteContent: noteContent,
+              includePrompts,
+              includeUnsaved
+            });
+            contextNotesCount = built.notesCount;
+            parts.push(built.text);
+          } else if (contextScope === 'note' && noteContent) {
+            contextNotesCount = 1;
+            parts.push(buildSingleNoteContext({ noteTitle, noteContent }));
+          }
 
-    if (ev.interaction?.id) {
-      interactionId = ev.interaction.id;
-    } else if (ev.interaction_id) {
-      interactionId = ev.interaction_id;
-    }
+          if (includeHistory) {
+            const hist = buildHistoryTranscript(body.history, session.name);
+            if (hist) parts.push(hist);
+          }
 
-    if (ev.event_type === 'step.start' && ev.step?.type === 'thought') {
-      writeSse(res, { type: 'status', text: 'Gemini обдумывает ответ...' });
-    } else if ((ev.event_type === 'step.delta' || ev.event_type === 'content.delta') && ev.delta) {
-      if (ev.delta.type === 'text' && ev.delta.text) {
-        writeSse(res, { type: 'delta', text: ev.delta.text });
-      } else if (ev.delta.type === 'thought_summary' && ev.delta.content?.text) {
-        writeSse(res, { type: 'status', text: 'Формирую ответ...' });
+          parts.push(`Сообщение (${session.name || 'Пользователь'}):\n${prompt}`);
+          return parts.join('\n\n');
+        };
+
+        let inputText;
+        if (prevId) {
+          const scopeChanged = prevContextKey && prevContextKey !== currentContextKey;
+          const vaultChanged =
+            contextScope === 'all' &&
+            currentVaultVersion !== null &&
+            prevContextVersion !== currentVaultVersion;
+
+          if (scopeChanged || vaultChanged) {
+            inputText = composeFullInput(false);
+          } else if (contextScope === 'all') {
+            const total = vault?.notes
+              ? vault.notes.filter((n) => includePrompts || n.folder !== 'Промпты').length
+              : 0;
+            contextNotesCount = total;
+            const openNotePatch =
+              includeUnsaved && noteTitle && noteContent
+                ? `[Актуальная открытая заметка «${noteTitle}»]\n${noteContent.slice(0, 12_000)}\n\n---\n`
+                : noteTitle
+                  ? `[Сейчас открыта заметка: «${noteTitle}»]\n\n`
+                  : '';
+            inputText = `${openNotePatch}${prompt}`;
+          } else if (contextScope === 'note' && noteContent) {
+            contextNotesCount = 1;
+            inputText = `${buildSingleNoteContext({ noteTitle, noteContent })}\n\n---\n${prompt}`;
+          } else {
+            inputText = prompt;
+          }
+        } else {
+          inputText = composeFullInput(true);
+        }
+
+        sendEvent({
+          type: 'status',
+          text:
+            contextScope === 'all' && contextNotesCount > 0
+              ? `Анализирую базу (${contextNotesCount} зам.)...`
+              : 'Подключение к Gemini...'
+        });
+
+        const payload = {
+          model,
+          system_instruction: systemInstruction,
+          input: inputText,
+          stream: true,
+          store: true,
+          generation_config: {
+            thinking_level: thinkingLevel
+          }
+        };
+        if (prevId) {
+          payload.previous_interaction_id = prevId;
+        }
+
+        // Send SSE keep-alive comments while waiting for first token or long pauses
+        let lastWriteTs = Date.now();
+        heartbeat = setInterval(() => {
+          if (!closed && Date.now() - lastWriteTs >= 2400) {
+            enqueueRaw(': ping\n\n');
+            lastWriteTs = Date.now();
+          }
+        }, 1200);
+
+        const callUpstream = (reqPayload) =>
+          fetch(GEMINI_INTERACTIONS_URL, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-goog-api-key': key
+            },
+            body: JSON.stringify(reqPayload),
+            signal: upstreamAbort.signal
+          });
+
+        let upstream = await callUpstream(payload);
+
+        if (!upstream.ok && prevId) {
+          const fallbackPayload = {
+            ...payload,
+            input: composeFullInput(true)
+          };
+          delete fallbackPayload.previous_interaction_id;
+          upstream = await callUpstream(fallbackPayload);
+        }
+
+        if (!upstream.ok || !upstream.body) {
+          const errRaw = await upstream.text().catch(() => '');
+          let msg = `Ошибка Google AI Studio (HTTP ${upstream.status})`;
+          try {
+            const parsed = JSON.parse(errRaw);
+            msg = parsed?.error?.message || parsed?.message || msg;
+          } catch {
+            if (errRaw) msg = errRaw.slice(0, 240);
+          }
+          sendEvent({ type: 'error', error: msg });
+          sendEvent({ type: 'done', interactionId: null, model });
+          finish();
+          return;
+        }
+
+        const reader = upstream.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let interactionId = null;
+        let completed = false;
+
+        const processLine = (rawLine) => {
+          const line = rawLine.trim();
+          if (!line.startsWith('data:')) return;
+          const dataStr = line.slice(5).trim();
+          if (!dataStr) return;
+          if (dataStr === '[DONE]') {
+            completed = true;
+            return;
+          }
+
+          let ev;
+          try {
+            ev = JSON.parse(dataStr);
+          } catch {
+            return;
+          }
+
+          if (ev.interaction?.id) {
+            interactionId = ev.interaction.id;
+          } else if (ev.interaction_id) {
+            interactionId = ev.interaction_id;
+          }
+
+          if (ev.event_type === 'step.start' && ev.step?.type === 'thought') {
+            sendEvent({ type: 'status', text: 'Gemini обдумывает ответ...' });
+            lastWriteTs = Date.now();
+          } else if (
+            (ev.event_type === 'step.delta' || ev.event_type === 'content.delta') &&
+            ev.delta
+          ) {
+            if (ev.delta.type === 'text' && ev.delta.text) {
+              sendEvent({ type: 'delta', text: ev.delta.text });
+              lastWriteTs = Date.now();
+            } else if (ev.delta.type === 'thought_summary' && ev.delta.content?.text) {
+              sendEvent({ type: 'status', text: 'Формирую ответ...' });
+              lastWriteTs = Date.now();
+            }
+          } else if (ev.event_type === 'interaction.completed') {
+            completed = true;
+          } else if (ev.event_type === 'error' || ev.error) {
+            const errMsg = ev.error?.message || ev.message || 'Ошибка генерации ответа';
+            sendEvent({ type: 'error', error: errMsg });
+            lastWriteTs = Date.now();
+          }
+        };
+
+        while (!closed && !completed) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+          for (const rawLine of lines) {
+            processLine(rawLine);
+            if (completed) break;
+          }
+        }
+
+        if (!closed && buffer.trim()) {
+          for (const rawLine of buffer.split('\n')) {
+            processLine(rawLine);
+          }
+        }
+
+        // Immediately release upstream socket once interaction.completed arrives (don't wait for idle keep-alive!)
+        reader.cancel().catch(() => {});
+
+        sendEvent({
+          type: 'done',
+          interactionId,
+          model,
+          contextScope,
+          contextNotesCount,
+          contextVaultVersion: currentVaultVersion,
+          contextKey: currentContextKey
+        });
+      } catch (err) {
+        if (err?.name !== 'AbortError' && !closed) {
+          console.error('/api/ai stream error:', err);
+          sendEvent({ type: 'error', error: 'Поток ответа прерван. Попробуйте ещё раз.' });
+          sendEvent({ type: 'done', interactionId: null, model });
+        }
+      } finally {
+        finish();
       }
-    } else if (ev.event_type === 'error' || ev.error) {
-      const errMsg = ev.error?.message || ev.message || 'Ошибка генерации ответа';
-      writeSse(res, { type: 'error', error: errMsg });
-    }
-  };
-
-  try {
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      buffer += decoder.decode(value, { stream: true });
-
-      const lines = buffer.split('\n');
-      buffer = lines.pop() || '';
-      for (const rawLine of lines) {
-        processLine(rawLine);
+    },
+    cancel() {
+      closed = true;
+      if (heartbeat) {
+        clearInterval(heartbeat);
+        heartbeat = null;
       }
+      upstreamAbort.abort();
     }
-    if (buffer.trim()) {
-      for (const rawLine of buffer.split('\n')) {
-        processLine(rawLine);
-      }
-    }
-  } catch (streamErr) {
-    if (streamErr?.name !== 'AbortError') {
-      console.error('/api/ai stream error:', streamErr);
-      writeSse(res, { type: 'error', error: 'Поток ответа прерван. Попробуйте ещё раз.' });
-    }
-  } finally {
-    cleanup();
-  }
-
-  writeSse(res, {
-    type: 'done',
-    interactionId,
-    model,
-    contextScope,
-    contextNotesCount,
-    contextVaultVersion: currentVaultVersion,
-    contextKey: currentContextKey
   });
-  if (!res.writableEnded) res.end();
+
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-store, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no'
+    }
+  });
 }
 
-async function handleImageGeneration(req, res, body, key) {
+async function handleImageGeneration(body, key) {
   const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
   if (!prompt) {
-    return sendJson(res, 400, { error: 'Введите промпт для генерации арта' });
+    return jsonResponse(400, { error: 'Введите промпт для генерации арта' });
   }
 
   const model = ALLOWED_IMAGE_MODELS.has(body.model)
@@ -517,19 +586,19 @@ async function handleImageGeneration(req, res, body, key) {
       parsed?.error?.message ||
       parsed?.message ||
       `Ошибка Google AI Studio (HTTP ${upstream.status})`;
-    return sendJson(res, upstream.status === 401 || upstream.status === 403 ? 403 : 502, {
+    return jsonResponse(upstream.status === 401 || upstream.status === 403 ? 403 : 502, {
       error: msg
     });
   }
 
   const { text, image } = extractInteractionOutputs(parsed);
   if (!image?.data) {
-    return sendJson(res, 502, {
+    return jsonResponse(502, {
       error: text || 'Модель не вернула изображение. Попробуйте другую модель или уточните промпт.'
     });
   }
 
-  return sendJson(res, 200, {
+  return jsonResponse(200, {
     mode: 'image',
     model,
     imageDataUrl: `data:${image.mimeType};base64,${image.data}`,
@@ -538,53 +607,53 @@ async function handleImageGeneration(req, res, body, key) {
   });
 }
 
-export default async function handler(req, res) {
-  const session = requireAuth(req, res);
-  if (!session) return;
-
-  if (req.method === 'GET') {
-    const hasEnvKey = Boolean((process.env.GEMINI_API_KEY || '').trim());
-    return sendJson(res, 200, {
-      configured: hasEnvKey,
-      textModels: [
-        { id: 'gemini-3.5-flash-lite', label: '3.5 Flash-Lite', desc: 'Быстрый и стабильный по всей базе (~5 сек)' },
-        { id: 'gemini-3.1-flash-lite', label: '3.1 Flash-Lite', desc: 'Самые быстрые ответы (~4 сек)' },
-        { id: 'gemini-helium', label: 'Gemini Helium', desc: 'Глубокий геймдизайн (дольше думает)' },
-        { id: 'gemini-4-neon', label: 'Gemini 4 Neon', desc: 'Макс. анализ и Luau-код (дольше думает)' }
-      ],
-      imageModels: [
-        { id: 'gemini-nano-banana-2.1', label: 'Nano Banana 2.1', desc: 'Оптимальное качество и скорость' },
-        { id: 'gemini-3.1-flash-lite-image', label: 'Nano Banana 2 Lite', desc: 'Ультрабыстрые наброски' },
-        { id: 'gemini-nano-banana-3', label: 'Nano Banana 3', desc: 'Макс. детализация (Paid)' }
-      ]
-    });
+export async function GET(request) {
+  const session = authenticateWebRequest(request);
+  if (!session) {
+    return jsonResponse(401, { error: 'Требуется код доступа' });
   }
 
-  if (req.method !== 'POST') {
-    return sendJson(res, 405, { error: 'Method not allowed' });
+  const hasEnvKey = Boolean((process.env.GEMINI_API_KEY || '').trim());
+  return jsonResponse(200, {
+    configured: hasEnvKey,
+    textModels: [
+      { id: 'gemini-3.5-flash-lite', label: '3.5 Flash-Lite', desc: 'Быстрый и стабильный по всей базе (~5 сек)' },
+      { id: 'gemini-3.1-flash-lite', label: '3.1 Flash-Lite', desc: 'Самые быстрые ответы (~4 сек)' },
+      { id: 'gemini-helium', label: 'Gemini Helium', desc: 'Глубокий геймдизайн (дольше думает)' },
+      { id: 'gemini-4-neon', label: 'Gemini 4 Neon', desc: 'Макс. анализ и Luau-код (дольше думает)' }
+    ],
+    imageModels: [
+      { id: 'gemini-nano-banana-2.1', label: 'Nano Banana 2.1', desc: 'Оптимальное качество и скорость' },
+      { id: 'gemini-3.1-flash-lite-image', label: 'Nano Banana 2 Lite', desc: 'Ультрабыстрые наброски' },
+      { id: 'gemini-nano-banana-3', label: 'Nano Banana 3', desc: 'Макс. детализация (Paid)' }
+    ]
+  });
+}
+
+export async function POST(request) {
+  const session = authenticateWebRequest(request);
+  if (!session) {
+    return jsonResponse(401, { error: 'Требуется код доступа' });
   }
 
-  const { key } = resolveApiKey(req);
+  const { key } = resolveApiKey(request);
   if (!key) {
-    return sendJson(res, 503, {
+    return jsonResponse(503, {
       code: 'NO_API_KEY',
       error:
         'Ключ Google AI Studio ещё не добавлен. Добавьте GEMINI_API_KEY в Vercel → Settings → Environment Variables и сделайте Redeploy.'
     });
   }
 
+  let body = {};
   try {
-    const body = await readJsonBody(req);
-    if (body.mode === 'image') {
-      return await handleImageGeneration(req, res, body, key);
-    }
-    return await handleStreamingChat(req, res, session, body, key);
-  } catch (err) {
-    console.error('/api/ai error:', err);
-    if (!res.headersSent) {
-      return sendJson(res, 500, { error: 'Ошибка соединения с Google AI Studio' });
-    }
-    writeSse(res, { type: 'error', error: 'Ошибка соединения с Google AI Studio' });
-    if (!res.writableEnded) res.end();
+    body = await request.json();
+  } catch {
+    return jsonResponse(400, { error: 'Некорректный JSON-запрос' });
   }
+
+  if (body.mode === 'image') {
+    return handleImageGeneration(body, key);
+  }
+  return handleStreamingChat(request, session, body, key);
 }

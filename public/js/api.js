@@ -118,24 +118,33 @@ export const api = {
     const decoder = new TextDecoder();
     let buffer = '';
 
+    const emitLine = (rawLine) => {
+      const line = rawLine.trim();
+      if (!line.startsWith('data:')) return;
+      const jsonStr = line.slice(5).trim();
+      if (!jsonStr || jsonStr === '[DONE]') return;
+      try {
+        const ev = JSON.parse(jsonStr);
+        if (onEvent) onEvent(ev);
+      } catch {
+        // ignore malformed partial chunk
+      }
+    };
+
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
       buffer += decoder.decode(value, { stream: true });
       const lines = buffer.split('\n');
       buffer = lines.pop() || '';
-
       for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line.startsWith('data:')) continue;
-        const jsonStr = line.slice(5).trim();
-        if (!jsonStr || jsonStr === '[DONE]') continue;
-        try {
-          const ev = JSON.parse(jsonStr);
-          if (onEvent) onEvent(ev);
-        } catch {
-          // ignore malformed partial chunk
-        }
+        emitLine(rawLine);
+      }
+    }
+
+    if (buffer.trim()) {
+      for (const rawLine of buffer.split('\n')) {
+        emitLine(rawLine);
       }
     }
   }

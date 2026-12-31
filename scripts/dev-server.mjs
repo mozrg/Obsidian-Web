@@ -7,7 +7,7 @@ import authHandler from '../api/auth.js';
 import vaultHandler from '../api/vault.js';
 import notesHandler from '../api/notes.js';
 import syncHandler from '../api/sync.js';
-import aiHandler from '../api/ai.js';
+import * as aiModule from '../api/ai.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -31,13 +31,92 @@ const API_ROUTES = {
   '/api/auth': authHandler,
   '/api/vault': vaultHandler,
   '/api/notes': notesHandler,
-  '/api/sync': syncHandler,
-  '/api/ai': aiHandler
+  '/api/sync': syncHandler
 };
+
+const WEB_API_ROUTES = {
+  '/api/ai': aiModule
+};
+
+async function runWebStandardRoute(mod, req, res, urlObj) {
+  const fn = mod[req.method];
+  if (typeof fn !== 'function') {
+    res.statusCode = 405;
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.end(JSON.stringify({ error: 'Method not allowed' }));
+    return;
+  }
+
+  const headers = new Headers();
+  for (const [k, v] of Object.entries(req.headers)) {
+    if (Array.isArray(v)) headers.set(k, v.join(', '));
+    else if (typeof v === 'string') headers.set(k, v);
+  }
+
+  let bodyBuf;
+  if (req.method !== 'GET' && req.method !== 'HEAD') {
+    const chunks = [];
+    for await (const c of req) chunks.push(typeof c === 'string' ? Buffer.from(c) : c);
+    bodyBuf = Buffer.concat(chunks);
+  }
+
+  const abortCtrl = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) abortCtrl.abort();
+  });
+
+  const webReq = new Request(urlObj.toString(), {
+    method: req.method,
+    headers,
+    body: bodyBuf && bodyBuf.length ? bodyBuf : undefined,
+    signal: abortCtrl.signal
+  });
+
+  const webRes = await fn(webReq);
+  res.statusCode = webRes.status;
+  webRes.headers.forEach((value, key) => {
+    res.setHeader(key, value);
+  });
+  res.flushHeaders?.();
+
+  if (!webRes.body) {
+    res.end();
+    return;
+  }
+
+  const reader = webRes.body.getReader();
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      if (!res.writableEnded) {
+        res.write(Buffer.from(value));
+      }
+    }
+  } finally {
+    if (!res.writableEnded) res.end();
+  }
+}
 
 const server = http.createServer(async (req, res) => {
   const urlObj = new URL(req.url, `http://localhost:${PORT}`);
   const pathname = urlObj.pathname;
+
+  if (WEB_API_ROUTES[pathname]) {
+    try {
+      await runWebStandardRoute(WEB_API_ROUTES[pathname], req, res, urlObj);
+    } catch (err) {
+      console.error('Unhandled Web API error:', err);
+      if (!res.headersSent) {
+        res.statusCode = 500;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ error: 'Internal Server Error' }));
+      } else if (!res.writableEnded) {
+        res.end();
+      }
+    }
+    return;
+  }
 
   if (API_ROUTES[pathname]) {
     try {
