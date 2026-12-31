@@ -2548,6 +2548,9 @@ body.is-dragging-blocks * {
 .ai-dd-icon.sky {
   color: #38bdf8;
 }
+.ai-dd-icon.emerald {
+  color: #34d399;
+}
 .ai-dd-icon svg {
   width: 14px;
   height: 14px;
@@ -2688,6 +2691,11 @@ body.is-dragging-blocks * {
   background: rgba(56, 189, 248, 0.14);
   border-color: rgba(56, 189, 248, 0.28);
   color: #7dd3fc;
+}
+.ai-opt-icon.emerald {
+  background: rgba(16, 185, 129, 0.15);
+  border-color: rgba(16, 185, 129, 0.32);
+  color: #6ee7b7;
 }
 .ai-opt-icon.muted {
   color: var(--text-muted);
@@ -3061,6 +3069,9 @@ body.is-dragging-blocks * {
   width: 12px;
   height: 12px;
   color: #fcd34d;
+}
+.chat-head-brand.deepseek svg {
+  color: #34d399;
 }
 
 .chat-head-chip {

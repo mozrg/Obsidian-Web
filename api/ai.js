@@ -4,13 +4,19 @@ import { getVaultData } from './_lib/store.js';
 export const maxDuration = 120;
 
 const GEMINI_INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1/interactions';
+const OPENCODE_GO_CHAT_URL = 'https://opencode.ai/inference/go/openai/v1/chat/completions';
 
-const ALLOWED_TEXT_MODELS = new Set([
+const GEMINI_TEXT_MODELS = new Set([
   'gemini-3.5-flash-lite',
   'gemini-3.1-flash-lite',
   'gemini-helium',
   'gemini-4-neon'
 ]);
+
+const OPENCODE_TEXT_MODELS = {
+  'deepseek-v4.1-flash': { upstreamModel: 'deepseek-v4.1-flash', reasoningEffort: 'low' },
+  'deepseek-v4.1-flash-deep': { upstreamModel: 'deepseek-v4.1-flash', reasoningEffort: 'high' }
+};
 
 const ALLOWED_IMAGE_MODELS = new Set([
   'gemini-nano-banana-2.1',
@@ -63,7 +69,7 @@ function authenticateWebRequest(request) {
   return getSessionFromRequest({ headers: { cookie } });
 }
 
-function resolveApiKey(request) {
+function resolveGeminiKey(request) {
   const envKey = (process.env.GEMINI_API_KEY || '').trim();
   if (envKey) return { key: envKey, source: 'env' };
 
@@ -71,6 +77,20 @@ function resolveApiKey(request) {
   if (headerKey) return { key: headerKey, source: 'session' };
 
   return { key: '', source: 'none' };
+}
+
+function resolveOpenCodeKey(request) {
+  const envKey = (process.env.OPENCODE_API_KEY || '').trim();
+  if (envKey) return { key: envKey, source: 'env' };
+
+  const headerKey = (request.headers.get('x-opencode-key') || '').trim();
+  if (headerKey) return { key: headerKey, source: 'session' };
+
+  return { key: '', source: 'none' };
+}
+
+function isOpenCodeModel(model) {
+  return Object.prototype.hasOwnProperty.call(OPENCODE_TEXT_MODELS, model);
 }
 
 function extractInteractionOutputs(data) {
@@ -152,7 +172,6 @@ function buildFullVaultContext({
     return true;
   });
 
-  // Put active note at the very end so it is freshest in attention and never truncated
   const ordered = [
     ...filtered.filter((n) => !n._isActive),
     ...filtered.filter((n) => n._isActive)
@@ -212,18 +231,8 @@ function buildHistoryTranscript(history, userName) {
   return `[Предыдущие сообщения диалога]\n${transcript}\n[Конец истории]`;
 }
 
-function handleStreamingChat(request, session, body, key) {
+function resolveCommonChatParams(body) {
   const prompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
-  if (!prompt) {
-    return jsonResponse(400, { error: 'Введите сообщение' });
-  }
-
-  const model = ALLOWED_TEXT_MODELS.has(body.model) ? body.model : 'gemini-3.5-flash-lite';
-  const prevId =
-    typeof body.previousInteractionId === 'string' && body.previousInteractionId.trim()
-      ? body.previousInteractionId.trim()
-      : null;
-
   let contextScope = ALLOWED_SCOPES.has(body.contextScope) ? body.contextScope : null;
   if (!contextScope) {
     contextScope = body.includeNoteContext === false ? 'none' : 'all';
@@ -235,9 +244,286 @@ function handleStreamingChat(request, session, body, key) {
     ? `${BASE_SYSTEM_INSTRUCTION}${EDIT_CAPABILITY_INSTRUCTION}`
     : BASE_SYSTEM_INSTRUCTION;
 
-  const noteId = typeof body.noteId === 'string' ? body.noteId : '';
-  const noteTitle = typeof body.noteTitle === 'string' ? body.noteTitle.slice(0, 140) : '';
-  const noteContent = typeof body.noteContent === 'string' ? body.noteContent : '';
+  return {
+    prompt,
+    contextScope,
+    includePrompts,
+    includeUnsaved,
+    allowEdits,
+    systemInstruction,
+    noteId: typeof body.noteId === 'string' ? body.noteId : '',
+    noteTitle: typeof body.noteTitle === 'string' ? body.noteTitle.slice(0, 140) : '',
+    noteContent: typeof body.noteContent === 'string' ? body.noteContent : ''
+  };
+}
+
+function handleOpenCodeStreamingChat(request, session, body, model, apiKey) {
+  const cfg = OPENCODE_TEXT_MODELS[model];
+  const params = resolveCommonChatParams(body);
+  if (!params.prompt) {
+    return jsonResponse(400, { error: 'Введите сообщение' });
+  }
+
+  const rawChatSession = typeof body.chatSessionId === 'string' ? body.chatSessionId.trim() : '';
+  const safeSessionId = /^ses_[a-zA-Z0-9_-]{6,64}$/.test(rawChatSession)
+    ? rawChatSession
+    : `ses_spirebound_${session.uid || 'default'}`;
+
+  const encoder = new TextEncoder();
+  const upstreamAbort = new AbortController();
+  let closed = false;
+  let heartbeat = null;
+
+  const onReqAbort = () => upstreamAbort.abort();
+  request.signal?.addEventListener('abort', onReqAbort, { once: true });
+
+  const stream = new ReadableStream({
+    async start(controller) {
+      const enqueueRaw = (str) => {
+        if (closed) return;
+        try {
+          controller.enqueue(encoder.encode(str));
+        } catch {
+          closed = true;
+        }
+      };
+      const sendEvent = (obj) => enqueueRaw(`data: ${JSON.stringify(obj)}\n\n`);
+      const finish = () => {
+        if (heartbeat) {
+          clearInterval(heartbeat);
+          heartbeat = null;
+        }
+        request.signal?.removeEventListener('abort', onReqAbort);
+        if (!closed) {
+          closed = true;
+          try {
+            controller.close();
+          } catch {
+            // already closed
+          }
+        }
+      };
+
+      try {
+        let vault = null;
+        let contextNotesCount = 0;
+        let contextBlock = '';
+
+        if (params.contextScope === 'all') {
+          sendEvent({ type: 'status', text: 'Читаю все заметки сайта...' });
+          try {
+            vault = await getVaultData();
+          } catch (err) {
+            console.error('/api/ai getVaultData error:', err);
+          }
+          if (vault?.notes?.length) {
+            const built = buildFullVaultContext({
+              vaultNotes: vault.notes,
+              vaultVersion: Number(vault.version || 1),
+              activeNoteId: params.noteId,
+              activeNoteTitle: params.noteTitle,
+              activeNoteContent: params.noteContent,
+              includePrompts: params.includePrompts,
+              includeUnsaved: params.includeUnsaved
+            });
+            contextNotesCount = built.notesCount;
+            contextBlock = built.text;
+          }
+        } else if (params.contextScope === 'note' && params.noteContent) {
+          contextNotesCount = 1;
+          contextBlock = buildSingleNoteContext({
+            noteTitle: params.noteTitle,
+            noteContent: params.noteContent
+          });
+        }
+
+        const currentVaultVersion = vault ? Number(vault.version || 1) : null;
+        const currentContextKey = `${params.contextScope}:${params.includePrompts ? '1' : '0'}`;
+
+        // Keep system + vault context as stable prefix so OpenCode Go prompt cache hits across turns!
+        const systemMessage = contextBlock
+          ? `${params.systemInstruction}\n\n${contextBlock}`
+          : params.systemInstruction;
+
+        const messages = [{ role: 'system', content: systemMessage }];
+
+        if (Array.isArray(body.history) && body.history.length > 0) {
+          for (const m of body.history.slice(-14)) {
+            if (!m || !m.text) continue;
+            const role = m.role === 'assistant' ? 'assistant' : 'user';
+            messages.push({ role, content: String(m.text).slice(0, 6000) });
+          }
+        }
+        messages.push({ role: 'user', content: params.prompt });
+
+        sendEvent({
+          type: 'status',
+          text:
+            params.contextScope === 'all' && contextNotesCount > 0
+              ? `DeepSeek анализирует базу (${contextNotesCount} зам.)...`
+              : 'Подключение к DeepSeek (OpenCode Go)...'
+        });
+
+        let lastWriteTs = Date.now();
+        heartbeat = setInterval(() => {
+          if (!closed && Date.now() - lastWriteTs >= 2400) {
+            enqueueRaw(': ping\n\n');
+            lastWriteTs = Date.now();
+          }
+        }, 1200);
+
+        const upstream = await fetch(OPENCODE_GO_CHAT_URL, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${apiKey}`,
+            'x-opencode-session': safeSessionId,
+            'User-Agent': 'Spirebound-Obsidian-Web/2.0'
+          },
+          body: JSON.stringify({
+            model: cfg.upstreamModel,
+            stream: true,
+            reasoning_effort: cfg.reasoningEffort,
+            messages
+          }),
+          signal: upstreamAbort.signal
+        });
+
+        if (!upstream.ok || !upstream.body) {
+          const errRaw = await upstream.text().catch(() => '');
+          let msg = `Ошибка OpenCode Go (HTTP ${upstream.status})`;
+          try {
+            const parsed = JSON.parse(errRaw);
+            msg = parsed?.error?.message || parsed?.message || msg;
+          } catch {
+            if (errRaw) msg = errRaw.slice(0, 240);
+          }
+          sendEvent({ type: 'error', error: msg });
+          sendEvent({ type: 'done', interactionId: null, model, provider: 'opencode' });
+          finish();
+          return;
+        }
+
+        const reader = upstream.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+        let completed = false;
+        let sentThinkingStatus = false;
+
+        const processLine = (rawLine) => {
+          const line = rawLine.trim();
+          if (!line.startsWith('data:')) return;
+          const dataStr = line.slice(5).trim();
+          if (!dataStr) return;
+          if (dataStr === '[DONE]') {
+            completed = true;
+            return;
+          }
+
+          let ev;
+          try {
+            ev = JSON.parse(dataStr);
+          } catch {
+            return;
+          }
+
+          if (ev.error) {
+            const errMsg = ev.error?.message || ev.message || 'Ошибка ответа DeepSeek';
+            sendEvent({ type: 'error', error: errMsg });
+            lastWriteTs = Date.now();
+            return;
+          }
+
+          const choice = ev.choices?.[0];
+          const delta = choice?.delta;
+          if (delta?.reasoning_content && !sentThinkingStatus) {
+            sentThinkingStatus = true;
+            sendEvent({ type: 'status', text: 'DeepSeek обдумывает ответ...' });
+            lastWriteTs = Date.now();
+          }
+          if (delta?.content) {
+            sendEvent({ type: 'delta', text: delta.content });
+            lastWriteTs = Date.now();
+          }
+          if (choice?.finish_reason === 'stop' || choice?.finish_reason === 'length') {
+            completed = true;
+          }
+        };
+
+        while (!closed && !completed) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+
+          const lines = buffer.split('\n');
+          buffer = lines.pop() || '';
+          for (const rawLine of lines) {
+            processLine(rawLine);
+            if (completed) break;
+          }
+        }
+
+        if (!closed && buffer.trim()) {
+          for (const rawLine of buffer.split('\n')) {
+            processLine(rawLine);
+          }
+        }
+
+        reader.cancel().catch(() => {});
+
+        sendEvent({
+          type: 'done',
+          interactionId: null,
+          model,
+          provider: 'opencode',
+          contextScope: params.contextScope,
+          contextNotesCount,
+          contextVaultVersion: currentVaultVersion,
+          contextKey: currentContextKey
+        });
+      } catch (err) {
+        if (err?.name !== 'AbortError' && !closed) {
+          console.error('/api/ai opencode stream error:', err);
+          sendEvent({ type: 'error', error: 'Поток ответа DeepSeek прерван. Попробуйте ещё раз.' });
+          sendEvent({ type: 'done', interactionId: null, model, provider: 'opencode' });
+        }
+      } finally {
+        finish();
+      }
+    },
+    cancel() {
+      closed = true;
+      if (heartbeat) {
+        clearInterval(heartbeat);
+        heartbeat = null;
+      }
+      upstreamAbort.abort();
+    }
+  });
+
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      'Content-Type': 'text/event-stream; charset=utf-8',
+      'Cache-Control': 'no-cache, no-store, no-transform',
+      Connection: 'keep-alive',
+      'X-Accel-Buffering': 'no'
+    }
+  });
+}
+
+function handleGeminiStreamingChat(request, session, body, key) {
+  const params = resolveCommonChatParams(body);
+  if (!params.prompt) {
+    return jsonResponse(400, { error: 'Введите сообщение' });
+  }
+
+  const model = GEMINI_TEXT_MODELS.has(body.model) ? body.model : 'gemini-3.5-flash-lite';
+  const prevId =
+    typeof body.previousInteractionId === 'string' && body.previousInteractionId.trim()
+      ? body.previousInteractionId.trim()
+      : null;
+
   const prevContextVersion = Number.isFinite(Number(body.contextVaultVersion))
     ? Number(body.contextVaultVersion)
     : null;
@@ -285,7 +571,7 @@ function handleStreamingChat(request, session, body, key) {
         let vault = null;
         let contextNotesCount = 0;
 
-        if (contextScope === 'all') {
+        if (params.contextScope === 'all') {
           sendEvent({ type: 'status', text: 'Читаю все заметки сайта...' });
           try {
             vault = await getVaultData();
@@ -298,25 +584,27 @@ function handleStreamingChat(request, session, body, key) {
         }
 
         const currentVaultVersion = vault ? Number(vault.version || 1) : null;
-        const currentContextKey = `${contextScope}:${includePrompts ? '1' : '0'}`;
+        const currentContextKey = `${params.contextScope}:${params.includePrompts ? '1' : '0'}`;
 
         const composeFullInput = (includeHistory) => {
           const parts = [];
-          if (contextScope === 'all' && vault?.notes?.length) {
+          if (params.contextScope === 'all' && vault?.notes?.length) {
             const built = buildFullVaultContext({
               vaultNotes: vault.notes,
               vaultVersion: currentVaultVersion,
-              activeNoteId: noteId,
-              activeNoteTitle: noteTitle,
-              activeNoteContent: noteContent,
-              includePrompts,
-              includeUnsaved
+              activeNoteId: params.noteId,
+              activeNoteTitle: params.noteTitle,
+              activeNoteContent: params.noteContent,
+              includePrompts: params.includePrompts,
+              includeUnsaved: params.includeUnsaved
             });
             contextNotesCount = built.notesCount;
             parts.push(built.text);
-          } else if (contextScope === 'note' && noteContent) {
+          } else if (params.contextScope === 'note' && params.noteContent) {
             contextNotesCount = 1;
-            parts.push(buildSingleNoteContext({ noteTitle, noteContent }));
+            parts.push(
+              buildSingleNoteContext({ noteTitle: params.noteTitle, noteContent: params.noteContent })
+            );
           }
 
           if (includeHistory) {
@@ -324,7 +612,7 @@ function handleStreamingChat(request, session, body, key) {
             if (hist) parts.push(hist);
           }
 
-          parts.push(`Сообщение (${session.name || 'Пользователь'}):\n${prompt}`);
+          parts.push(`Сообщение (${session.name || 'Пользователь'}):\n${params.prompt}`);
           return parts.join('\n\n');
         };
 
@@ -332,29 +620,29 @@ function handleStreamingChat(request, session, body, key) {
         if (prevId) {
           const scopeChanged = prevContextKey && prevContextKey !== currentContextKey;
           const vaultChanged =
-            contextScope === 'all' &&
+            params.contextScope === 'all' &&
             currentVaultVersion !== null &&
             prevContextVersion !== currentVaultVersion;
 
           if (scopeChanged || vaultChanged) {
             inputText = composeFullInput(false);
-          } else if (contextScope === 'all') {
+          } else if (params.contextScope === 'all') {
             const total = vault?.notes
-              ? vault.notes.filter((n) => includePrompts || n.folder !== 'Промпты').length
+              ? vault.notes.filter((n) => params.includePrompts || n.folder !== 'Промпты').length
               : 0;
             contextNotesCount = total;
             const openNotePatch =
-              includeUnsaved && noteTitle && noteContent
-                ? `[Актуальная открытая заметка «${noteTitle}»]\n${noteContent.slice(0, 12_000)}\n\n---\n`
-                : noteTitle
-                  ? `[Сейчас открыта заметка: «${noteTitle}»]\n\n`
+              params.includeUnsaved && params.noteTitle && params.noteContent
+                ? `[Актуальная открытая заметка «${params.noteTitle}»]\n${params.noteContent.slice(0, 12_000)}\n\n---\n`
+                : params.noteTitle
+                  ? `[Сейчас открыта заметка: «${params.noteTitle}»]\n\n`
                   : '';
-            inputText = `${openNotePatch}${prompt}`;
-          } else if (contextScope === 'note' && noteContent) {
+            inputText = `${openNotePatch}${params.prompt}`;
+          } else if (params.contextScope === 'note' && params.noteContent) {
             contextNotesCount = 1;
-            inputText = `${buildSingleNoteContext({ noteTitle, noteContent })}\n\n---\n${prompt}`;
+            inputText = `${buildSingleNoteContext({ noteTitle: params.noteTitle, noteContent: params.noteContent })}\n\n---\n${params.prompt}`;
           } else {
-            inputText = prompt;
+            inputText = params.prompt;
           }
         } else {
           inputText = composeFullInput(true);
@@ -363,14 +651,14 @@ function handleStreamingChat(request, session, body, key) {
         sendEvent({
           type: 'status',
           text:
-            contextScope === 'all' && contextNotesCount > 0
+            params.contextScope === 'all' && contextNotesCount > 0
               ? `Анализирую базу (${contextNotesCount} зам.)...`
               : 'Подключение к Gemini...'
         });
 
         const payload = {
           model,
-          system_instruction: systemInstruction,
+          system_instruction: params.systemInstruction,
           input: inputText,
           stream: true,
           store: true,
@@ -382,7 +670,6 @@ function handleStreamingChat(request, session, body, key) {
           payload.previous_interaction_id = prevId;
         }
 
-        // Send SSE keep-alive comments while waiting for first token or long pauses
         let lastWriteTs = Date.now();
         heartbeat = setInterval(() => {
           if (!closed && Date.now() - lastWriteTs >= 2400) {
@@ -423,7 +710,7 @@ function handleStreamingChat(request, session, body, key) {
             if (errRaw) msg = errRaw.slice(0, 240);
           }
           sendEvent({ type: 'error', error: msg });
-          sendEvent({ type: 'done', interactionId: null, model });
+          sendEvent({ type: 'done', interactionId: null, model, provider: 'gemini' });
           finish();
           return;
         }
@@ -499,14 +786,14 @@ function handleStreamingChat(request, session, body, key) {
           }
         }
 
-        // Immediately release upstream socket once interaction.completed arrives (don't wait for idle keep-alive!)
         reader.cancel().catch(() => {});
 
         sendEvent({
           type: 'done',
           interactionId,
           model,
-          contextScope,
+          provider: 'gemini',
+          contextScope: params.contextScope,
           contextNotesCount,
           contextVaultVersion: currentVaultVersion,
           contextKey: currentContextKey
@@ -515,7 +802,7 @@ function handleStreamingChat(request, session, body, key) {
         if (err?.name !== 'AbortError' && !closed) {
           console.error('/api/ai stream error:', err);
           sendEvent({ type: 'error', error: 'Поток ответа прерван. Попробуйте ещё раз.' });
-          sendEvent({ type: 'done', interactionId: null, model });
+          sendEvent({ type: 'done', interactionId: null, model, provider: 'gemini' });
         }
       } finally {
         finish();
@@ -613,14 +900,19 @@ export async function GET(request) {
     return jsonResponse(401, { error: 'Требуется код доступа' });
   }
 
-  const hasEnvKey = Boolean((process.env.GEMINI_API_KEY || '').trim());
+  const hasGeminiKey = Boolean((process.env.GEMINI_API_KEY || '').trim());
+  const hasOpencodeKey = Boolean((process.env.OPENCODE_API_KEY || '').trim());
   return jsonResponse(200, {
-    configured: hasEnvKey,
+    configured: hasGeminiKey,
+    geminiConfigured: hasGeminiKey,
+    opencodeConfigured: hasOpencodeKey,
     textModels: [
-      { id: 'gemini-3.5-flash-lite', label: '3.5 Flash-Lite', desc: 'Быстрый и стабильный по всей базе (~5 сек)' },
-      { id: 'gemini-3.1-flash-lite', label: '3.1 Flash-Lite', desc: 'Самые быстрые ответы (~4 сек)' },
-      { id: 'gemini-helium', label: 'Gemini Helium', desc: 'Глубокий геймдизайн (дольше думает)' },
-      { id: 'gemini-4-neon', label: 'Gemini 4 Neon', desc: 'Макс. анализ и Luau-код (дольше думает)' }
+      { id: 'deepseek-v4.1-flash', provider: 'opencode', label: 'DeepSeek V4.1 Flash', desc: 'OpenCode Go · быстрый, 1M контекст' },
+      { id: 'deepseek-v4.1-flash-deep', provider: 'opencode', label: 'DeepSeek V4.1 Глубокий', desc: 'OpenCode Go · усиленное рассуждение' },
+      { id: 'gemini-3.5-flash-lite', provider: 'gemini', label: '3.5 Flash-Lite', desc: 'Google AI · вся база за ~5 сек' },
+      { id: 'gemini-3.1-flash-lite', provider: 'gemini', label: '3.1 Flash-Lite', desc: 'Google AI · молниеносные ответы' },
+      { id: 'gemini-helium', provider: 'gemini', label: 'Gemini Helium', desc: 'Google AI · глубокий геймдизайн' },
+      { id: 'gemini-4-neon', provider: 'gemini', label: 'Gemini 4 Neon', desc: 'Google AI · макс. анализ и Luau' }
     ],
     imageModels: [
       { id: 'gemini-nano-banana-2.1', label: 'Nano Banana 2.1', desc: 'Оптимальное качество и скорость' },
@@ -636,15 +928,6 @@ export async function POST(request) {
     return jsonResponse(401, { error: 'Требуется код доступа' });
   }
 
-  const { key } = resolveApiKey(request);
-  if (!key) {
-    return jsonResponse(503, {
-      code: 'NO_API_KEY',
-      error:
-        'Ключ Google AI Studio ещё не добавлен. Добавьте GEMINI_API_KEY в Vercel → Settings → Environment Variables и сделайте Redeploy.'
-    });
-  }
-
   let body = {};
   try {
     body = await request.json();
@@ -653,7 +936,37 @@ export async function POST(request) {
   }
 
   if (body.mode === 'image') {
+    const { key } = resolveGeminiKey(request);
+    if (!key) {
+      return jsonResponse(503, {
+        code: 'NO_API_KEY',
+        error:
+          'Ключ Google AI Studio не добавлен. Добавьте GEMINI_API_KEY в Vercel → Environment Variables и сделайте Redeploy.'
+      });
+    }
     return handleImageGeneration(body, key);
   }
-  return handleStreamingChat(request, session, body, key);
+
+  if (isOpenCodeModel(body.model)) {
+    const { key } = resolveOpenCodeKey(request);
+    if (!key) {
+      return jsonResponse(503, {
+        code: 'NO_OPENCODE_KEY',
+        error:
+          'Ключ OpenCode Go не добавлен. Добавьте OPENCODE_API_KEY в Vercel → Settings → Environment Variables и сделайте Redeploy (или вставьте oc_sk_... в поле выше на эту сессию).'
+      });
+    }
+    return handleOpenCodeStreamingChat(request, session, body, body.model, key);
+  }
+
+  const { key } = resolveGeminiKey(request);
+  if (!key) {
+    return jsonResponse(503, {
+      code: 'NO_API_KEY',
+      error:
+        'Ключ Google AI Studio ещё не добавлен. Добавьте GEMINI_API_KEY в Vercel → Settings → Environment Variables и сделайте Redeploy.'
+    });
+  }
+
+  return handleGeminiStreamingChat(request, session, body, key);
 }

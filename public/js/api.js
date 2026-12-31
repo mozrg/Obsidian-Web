@@ -102,10 +102,11 @@ export const api = {
       body: JSON.stringify(payload)
     });
   },
-  async aiChatStream(payload, { sessionKey = '', signal, onEvent } = {}) {
+  async aiChatStream(payload, { sessionKey = '', opencodeKey = '', signal, onEvent } = {}) {
     const headers = {
       'Content-Type': 'application/json',
-      ...(sessionKey ? { 'X-Gemini-Key': sessionKey } : {})
+      ...(sessionKey ? { 'X-Gemini-Key': sessionKey } : {}),
+      ...(opencodeKey ? { 'X-OpenCode-Key': opencodeKey } : {})
     };
     const resp = await fetch('/api/ai', {
       method: 'POST',

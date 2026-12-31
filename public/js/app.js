@@ -32,6 +32,7 @@ const PREF_NAME_KEY = 'spirebound_user_name';
 const PREF_COLOR_KEY = 'spirebound_user_color';
 const VAULT_CACHE_KEY = 'spirebound_vault_cache_v3';
 const SESSION_AI_KEY = 'spirebound_session_gemini_key';
+const SESSION_OPENCODE_KEY = 'spirebound_session_opencode_key';
 const AI_CHAT_STORAGE_KEY = 'spirebound_ai_chat_history_v1';
 const AI_PREFS_STORAGE_KEY = 'spirebound_ai_prefs_v2';
 const SYNC_ACTIVE_MS = 650;
@@ -79,6 +80,7 @@ const state = {
   inFlightSync: false,
   switcherIndex: 0,
   aiConfigured: false,
+  aiOpencodeConfigured: false,
   aiTab: 'chat',
   aiTextModel: 'gemini-3.5-flash-lite',
   aiImageModel: 'gemini-nano-banana-2.1',
@@ -88,6 +90,7 @@ const state = {
   aiAllowEdits: true,
   aiContextVaultVersion: null,
   aiContextKey: '',
+  aiChatSessionId: '',
   aiAspectRatio: '1:1',
   aiMessages: [],
   aiInteractionId: null,
@@ -239,6 +242,7 @@ const el = {
   aiModelTriggerLabel: document.getElementById('aiModelTriggerLabel'),
   aiModelMenu: document.getElementById('aiModelMenu'),
   aiKeyBanner: document.getElementById('aiKeyBanner'),
+  aiKeyBannerText: document.getElementById('aiKeyBannerText'),
   aiSessionKeyInput: document.getElementById('aiSessionKeyInput'),
   saveSessionKeyBtn: document.getElementById('saveSessionKeyBtn'),
   aiTabChat: document.getElementById('aiTabChat'),
@@ -3777,16 +3781,90 @@ const AI_SVG = {
 };
 
 const AI_TEXT_MODEL_META = {
-  'gemini-3.5-flash-lite': { label: '3.5 Flash-Lite', short: '3.5 Lite', icon: AI_SVG.zap, tone: 'amber' },
+  'deepseek-v4.1-flash': {
+    provider: 'opencode',
+    brand: 'DeepSeek',
+    label: 'DeepSeek V4.1 Flash',
+    short: 'DS V4.1',
+    icon: AI_SVG.layers,
+    tone: 'emerald'
+  },
+  'deepseek-v4.1-flash-deep': {
+    provider: 'opencode',
+    brand: 'DeepSeek',
+    label: 'DeepSeek V4.1 Глубокий',
+    short: 'DS Deep',
+    icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"></circle><path d="M12 7v5l3 3"></path></svg>',
+    tone: 'emerald'
+  },
+  'gemini-3.5-flash-lite': {
+    provider: 'gemini',
+    brand: 'Gemini',
+    label: '3.5 Flash-Lite',
+    short: '3.5 Lite',
+    icon: AI_SVG.zap,
+    tone: 'amber'
+  },
   'gemini-3.1-flash-lite': {
+    provider: 'gemini',
+    brand: 'Gemini',
     label: '3.1 Flash-Lite',
     short: '3.1 Lite',
     icon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"></path><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"></path></svg>',
     tone: 'amber'
   },
-  'gemini-helium': { label: 'Gemini Helium', short: 'Helium', icon: AI_SVG.sparkle, tone: '' },
-  'gemini-4-neon': { label: 'Gemini 4 Neon', short: '4 Neon', icon: AI_SVG.cpu, tone: 'sky' }
+  'gemini-helium': {
+    provider: 'gemini',
+    brand: 'Gemini',
+    label: 'Gemini Helium',
+    short: 'Helium',
+    icon: AI_SVG.sparkle,
+    tone: ''
+  },
+  'gemini-4-neon': {
+    provider: 'gemini',
+    brand: 'Gemini',
+    label: 'Gemini 4 Neon',
+    short: '4 Neon',
+    icon: AI_SVG.cpu,
+    tone: 'sky'
+  }
 };
+
+function generateChatSessionId() {
+  return `ses_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 10)}`;
+}
+
+function getActiveAiProvider() {
+  if (state.aiTab === 'image') return 'gemini';
+  return AI_TEXT_MODEL_META[state.aiTextModel]?.provider || 'gemini';
+}
+
+function getSessionOpenCodeKey() {
+  return sessionStorage.getItem(SESSION_OPENCODE_KEY) || '';
+}
+
+function updateAiKeyBannerVisibility() {
+  if (!el.aiKeyBanner) return;
+  const provider = getActiveAiProvider();
+  if (provider === 'opencode') {
+    const hasKey = state.aiOpencodeConfigured || Boolean(getSessionOpenCodeKey());
+    el.aiKeyBanner.classList.toggle('hidden', hasKey);
+    if (el.aiKeyBannerText) {
+      el.aiKeyBannerText.innerHTML =
+        '<strong>Нужен ключ OpenCode Go:</strong> добавьте <code>OPENCODE_API_KEY</code> в Vercel → Environment Variables + Redeploy.';
+    }
+    el.aiSessionKeyInput.placeholder = 'Или вставьте ключ oc_sk_... на эту сессию браузера...';
+  } else {
+    const hasKey = state.aiConfigured || Boolean(getSessionAiKey());
+    el.aiKeyBanner.classList.toggle('hidden', hasKey);
+    if (el.aiKeyBannerText) {
+      el.aiKeyBannerText.innerHTML =
+        '<strong>Нужен ключ Google AI Studio:</strong> добавьте <code>GEMINI_API_KEY</code> в Vercel → Environment Variables + Redeploy.';
+    }
+    el.aiSessionKeyInput.placeholder = 'Или вставьте ключ Gemini на эту сессию браузера...';
+  }
+}
 
 const AI_IMAGE_MODEL_META = {
   'gemini-nano-banana-2.1': { label: 'Nano Banana 2.1' },
@@ -3841,9 +3919,13 @@ function loadAiChatHistory() {
     if (typeof parsed.interactionId === 'string') state.aiInteractionId = parsed.interactionId;
     if (Number.isFinite(parsed.contextVaultVersion)) state.aiContextVaultVersion = parsed.contextVaultVersion;
     if (typeof parsed.contextKey === 'string') state.aiContextKey = parsed.contextKey;
+    if (typeof parsed.chatSessionId === 'string' && parsed.chatSessionId.startsWith('ses_')) {
+      state.aiChatSessionId = parsed.chatSessionId;
+    }
   } catch {
     // ignore
   }
+  if (!state.aiChatSessionId) state.aiChatSessionId = generateChatSessionId();
 }
 
 function saveAiChatHistory() {
@@ -3854,7 +3936,8 @@ function saveAiChatHistory() {
         messages: state.aiMessages.slice(-40),
         interactionId: state.aiInteractionId,
         contextVaultVersion: state.aiContextVaultVersion,
-        contextKey: state.aiContextKey
+        contextKey: state.aiContextKey,
+        chatSessionId: state.aiChatSessionId
       })
     );
   } catch {
@@ -4004,6 +4087,7 @@ function setAiTab(tab) {
   });
   el.aiTabChat.classList.toggle('hidden', tab !== 'chat');
   el.aiTabImage.classList.toggle('hidden', tab !== 'image');
+  updateAiKeyBannerVisibility();
 }
 
 // Parse ```spirebound-edit ... ``` proposal blocks from assistant messages
@@ -4467,6 +4551,10 @@ function renderAiChatMessages(scrollToBottom = true) {
       }
 
       const modelMeta = AI_TEXT_MODEL_META[m.model];
+      const isDeepSeek = modelMeta?.provider === 'opencode';
+      const brandName = isDeepSeek ? 'DeepSeek' : 'Gemini';
+      const brandIcon = isDeepSeek ? AI_SVG.layers : AI_SVG.sparkle;
+      const brandCls = isDeepSeek ? 'chat-head-brand deepseek' : 'chat-head-brand';
       const modelChip = modelMeta ? `<span class="chat-head-chip">${escapeHtml(modelMeta.short)}</span>` : '';
       const ctxChip = m.contextLabel ? `<span class="chat-head-chip">${escapeHtml(m.contextLabel)}</span>` : '';
 
@@ -4474,7 +4562,7 @@ function renderAiChatMessages(scrollToBottom = true) {
         return `
           <div class="chat-msg assistant" data-msg-idx="${idx}">
             <div class="chat-msg-head">
-              <span class="chat-head-brand">${AI_SVG.sparkle}<span>Gemini</span></span>
+              <span class="${brandCls}">${brandIcon}<span>${brandName}</span></span>
               ${modelChip}
               <span>${timeStr}</span>
             </div>
@@ -4539,7 +4627,7 @@ function renderAiChatMessages(scrollToBottom = true) {
       return `
         <div class="chat-msg assistant" data-msg-idx="${idx}">
           <div class="chat-msg-head">
-            <span class="chat-head-brand">${AI_SVG.sparkle}<span>Gemini</span></span>
+            <span class="${brandCls}">${brandIcon}<span>${brandName}</span></span>
             ${modelChip}
             ${ctxChip}
             <span>${timeStr}</span>
@@ -4593,14 +4681,15 @@ async function openAiModal({ tab = 'chat', imagePrompt = '', autoGenerate = fals
 
   try {
     const status = await api.aiStatus();
-    state.aiConfigured = Boolean(status.configured);
-    const hasKey = state.aiConfigured || Boolean(getSessionAiKey());
-    el.aiKeyBanner.classList.toggle('hidden', hasKey);
-    if (autoGenerate && hasKey && imagePrompt) {
+    state.aiConfigured = Boolean(status.geminiConfigured ?? status.configured);
+    state.aiOpencodeConfigured = Boolean(status.opencodeConfigured);
+    updateAiKeyBannerVisibility();
+    const hasGeminiKey = state.aiConfigured || Boolean(getSessionAiKey());
+    if (autoGenerate && hasGeminiKey && imagePrompt) {
       runAiImageGeneration();
     }
   } catch {
-    el.aiKeyBanner.classList.remove('hidden');
+    updateAiKeyBannerVisibility();
   }
 
   if (tab === 'chat') el.aiChatInput.focus();
@@ -4662,6 +4751,8 @@ async function sendAiChatMessage(overridePrompt = '') {
     });
   };
 
+  if (!state.aiChatSessionId) state.aiChatSessionId = generateChatSessionId();
+
   let receivedDone = false;
   try {
     await api.aiChatStream(
@@ -4669,6 +4760,7 @@ async function sendAiChatMessage(overridePrompt = '') {
         prompt,
         model: state.aiTextModel,
         previousInteractionId: state.aiInteractionId,
+        chatSessionId: state.aiChatSessionId,
         history: priorHistory,
         contextScope: state.aiContextScope,
         includePrompts: state.aiIncludePrompts,
@@ -4682,6 +4774,7 @@ async function sendAiChatMessage(overridePrompt = '') {
       },
       {
         sessionKey: getSessionAiKey(),
+        opencodeKey: getSessionOpenCodeKey(),
         signal: controller.signal,
         onEvent: (ev) => {
           if (ev.type === 'status' && ev.text) {
@@ -4785,6 +4878,7 @@ el.aiModelMenu.addEventListener('click', (e) => {
     state.aiInteractionId = null; // cleanly transfer full history on model change
     saveAiPrefs();
     syncAiModelUi();
+    updateAiKeyBannerVisibility();
   }
   closeAllAiDropdowns();
 });
@@ -4867,6 +4961,7 @@ el.aiNewChatBtn.addEventListener('click', () => {
   state.aiInteractionId = null;
   state.aiContextVaultVersion = null;
   state.aiContextKey = '';
+  state.aiChatSessionId = generateChatSessionId();
   saveAiChatHistory();
   renderAiChatMessages(true);
   el.aiChatInput.focus();
@@ -4889,10 +4984,16 @@ document.querySelectorAll('.ai-ratio-btn').forEach((btn) => {
 el.saveSessionKeyBtn.addEventListener('click', () => {
   const k = el.aiSessionKeyInput.value.trim();
   if (!k) return;
-  sessionStorage.setItem(SESSION_AI_KEY, k);
+  const provider = getActiveAiProvider();
+  if (provider === 'opencode' || k.startsWith('oc_sk_')) {
+    sessionStorage.setItem(SESSION_OPENCODE_KEY, k);
+    showToast('Ключ OpenCode Go применён для текущей сессии браузера');
+  } else {
+    sessionStorage.setItem(SESSION_AI_KEY, k);
+    showToast('Ключ Gemini применён для текущей сессии браузера');
+  }
   el.aiSessionKeyInput.value = '';
-  el.aiKeyBanner.classList.add('hidden');
-  showToast('Ключ применён для текущей сессии браузера');
+  updateAiKeyBannerVisibility();
 });
 
 el.aiChatSendBtn.addEventListener('click', () => sendAiChatMessage());
