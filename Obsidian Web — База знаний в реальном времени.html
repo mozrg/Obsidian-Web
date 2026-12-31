@@ -1,0 +1,1631 @@
+<!DOCTYPE html>
+<html lang="ru" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Obsidian Web — База знаний в реальном времени</title>
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Шрифты Inter и JetBrains Mono -->
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          colors: {
+            obs: {
+              bg: '#1e1e1e',
+              sidebar: '#161618',
+              card: '#26262a',
+              hover: '#2d2d33',
+              border: '#2e2e34',
+              accent: '#7c3aed',
+              accentLight: '#a855f7',
+              text: '#dcddde',
+              muted: '#8e8e93',
+            }
+          },
+          fontFamily: {
+            sans: ['Inter', 'system-ui', '-apple-system', 'sans-serif'],
+            mono: ['JetBrains Mono', 'ui-monospace', 'SFMono-Regular', 'monospace'],
+          }
+        }
+      }
+    }
+  </script>
+
+  <style>
+    /* Кастомные скроллбары в стиле Obsidian */
+    ::-webkit-scrollbar {
+      width: 6px;
+      height: 6px;
+    }
+    ::-webkit-scrollbar-track {
+      background: transparent;
+    }
+    ::-webkit-scrollbar-thumb {
+      background: #333339;
+      border-radius: 9999px;
+    }
+    ::-webkit-scrollbar-thumb:hover {
+      background: #4b4b55;
+    }
+
+    body {
+      background-color: #1e1e1e;
+      color: #dcddde;
+      font-family: 'Inter', system-ui, sans-serif;
+      overflow: hidden;
+    }
+
+    /* Стили для Markdown-превью */
+    .md-preview h1 {
+      font-size: 1.85rem;
+      font-weight: 700;
+      color: #f3f4f6;
+      margin-top: 1.25rem;
+      margin-bottom: 0.75rem;
+      padding-bottom: 0.35rem;
+      border-bottom: 1px solid #2e2e34;
+      line-height: 1.3;
+    }
+    .md-preview h2 {
+      font-size: 1.4rem;
+      font-weight: 600;
+      color: #e5e7eb;
+      margin-top: 1.25rem;
+      margin-bottom: 0.6rem;
+      line-height: 1.35;
+    }
+    .md-preview h3 {
+      font-size: 1.15rem;
+      font-weight: 600;
+      color: #d1d5db;
+      margin-top: 1rem;
+      margin-bottom: 0.5rem;
+    }
+    .md-preview p {
+      margin-bottom: 0.85rem;
+      line-height: 1.7;
+      color: #dcddde;
+    }
+    .md-preview ul {
+      list-style-type: disc;
+      padding-left: 1.5rem;
+      margin-bottom: 0.85rem;
+    }
+    .md-preview ol {
+      list-style-type: decimal;
+      padding-left: 1.5rem;
+      margin-bottom: 0.85rem;
+    }
+    .md-preview li {
+      margin-bottom: 0.3rem;
+      line-height: 1.6;
+    }
+    .md-preview li.task-item {
+      list-style: none;
+      margin-left: -1.5rem;
+      display: flex;
+      align-items: flex-start;
+      gap: 0.55rem;
+    }
+    .md-preview blockquote {
+      border-left: 3px solid #7c3aed;
+      background: rgba(124, 58, 237, 0.08);
+      padding: 0.6rem 1rem;
+      margin: 0.85rem 0;
+      border-radius: 0 0.5rem 0.5rem 0;
+      color: #c4b5fd;
+      font-style: italic;
+    }
+    .md-preview code.inline-code {
+      font-family: 'JetBrains Mono', monospace;
+      background: #26262a;
+      color: #e879f9;
+      padding: 0.15rem 0.4rem;
+      border-radius: 0.35rem;
+      font-size: 0.875em;
+    }
+    .md-preview pre {
+      background: #141416;
+      border: 1px solid #2e2e34;
+      border-radius: 0.6rem;
+      padding: 0.9rem 1rem;
+      overflow-x: auto;
+      margin: 0.9rem 0;
+    }
+    .md-preview pre code {
+      font-family: 'JetBrains Mono', monospace;
+      font-size: 0.85rem;
+      color: #e2e8f0;
+      line-height: 1.55;
+    }
+    .md-preview hr {
+      border: none;
+      border-top: 1px solid #2e2e34;
+      margin: 1.25rem 0;
+    }
+    .md-preview del {
+      color: #8e8e93;
+      text-decoration: line-through;
+    }
+    .md-preview strong {
+      color: #ffffff;
+      font-weight: 600;
+    }
+    .md-preview em {
+      color: #e2e8f0;
+      font-style: italic;
+    }
+
+    /* Wikilinks */
+    .wikilink {
+      color: #a855f7;
+      text-decoration: none;
+      border-bottom: 1px solid rgba(168, 85, 247, 0.45);
+      cursor: pointer;
+      transition: all 0.15s ease;
+      padding: 0 2px;
+      border-radius: 3px;
+    }
+    .wikilink:hover {
+      background: rgba(168, 85, 247, 0.18);
+      color: #c084fc;
+    }
+    .wikilink.unresolved {
+      color: #9ca3af;
+      border-bottom: 1px dashed #6b7280;
+    }
+    .wikilink.unresolved:hover {
+      color: #d8b4fe;
+      border-bottom-color: #a855f7;
+      background: rgba(124, 58, 237, 0.12);
+    }
+
+    /* Теги */
+    .tag-pill {
+      display: inline-flex;
+      align-items: center;
+      background: rgba(124, 58, 237, 0.18);
+      color: #c084fc;
+      border: 1px solid rgba(168, 85, 247, 0.3);
+      border-radius: 9999px;
+      padding: 0.05rem 0.55rem;
+      font-size: 0.8em;
+      font-weight: 500;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .tag-pill:hover {
+      background: rgba(124, 58, 237, 0.35);
+      color: #f3e8ff;
+    }
+
+    /* Чекбоксы */
+    .md-checkbox {
+      appearance: none;
+      width: 1.05rem;
+      height: 1.05rem;
+      margin-top: 0.25rem;
+      border: 1.5px solid #6b7280;
+      border-radius: 0.25rem;
+      background: #161618;
+      cursor: pointer;
+      display: inline-grid;
+      place-content: center;
+      flex-shrink: 0;
+      transition: all 0.15s ease;
+    }
+    .md-checkbox:checked {
+      background: #7c3aed;
+      border-color: #7c3aed;
+    }
+    .md-checkbox:checked::before {
+      content: "";
+      width: 0.55rem;
+      height: 0.55rem;
+      transform: scale(1);
+      box-shadow: inset 1em 1em white;
+      clip-path: polygon(14% 44%, 0 65%, 50% 100%, 100% 16%, 80% 0%, 43% 62%);
+    }
+  </style>
+</head>
+<body class="h-screen w-screen flex flex-col select-none bg-obs-bg text-obs-text">
+
+  <!-- Основной контейнер приложения -->
+  <div class="flex-1 flex min-h-0 relative overflow-hidden">
+
+    <!-- Мобильный оверлей для сайдбаров -->
+    <div id="mobileOverlay" class="fixed inset-0 bg-black/60 z-30 hidden lg:hidden" onclick="closeMobileSidebars()"></div>
+
+    <!-- ==================== ЛЕВЫЙ САЙДБАР (ПРОВОДНИК) ==================== -->
+    <aside id="leftSidebar" class="fixed lg:static inset-y-0 left-0 z-40 w-72 bg-obs-sidebar border-r border-obs-border flex flex-col transition-transform duration-200 -translate-x-full lg:translate-x-0 shrink-0">
+      <!-- Шапка сайдбара -->
+      <div class="h-12 px-3.5 flex items-center justify-between border-b border-obs-border shrink-0">
+        <div class="flex items-center gap-2">
+          <!-- Логотип Obsidian Web -->
+          <div class="w-7 h-7 rounded-lg bg-gradient-to-br from-purple-600 to-violet-800 flex items-center justify-center shadow-md shadow-purple-900/40">
+            <svg class="w-4 h-4 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+              <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"></polygon>
+              <polyline points="12 22 12 12 21 7"></polyline>
+              <polyline points="12 12 3 7"></polyline>
+            </svg>
+          </div>
+          <span class="font-semibold text-sm tracking-tight text-white">Obsidian Web</span>
+        </div>
+        <button onclick="createNewNote()" title="Новая заметка" class="p-1.5 rounded-lg bg-obs-accent hover:bg-purple-500 text-white transition flex items-center gap-1 text-xs font-medium px-2.5">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+          <span>Новая</span>
+        </button>
+      </div>
+
+      <!-- Поиск -->
+      <div class="p-3 border-b border-obs-border shrink-0">
+        <div class="relative">
+          <svg class="w-4 h-4 text-obs-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <circle cx="11" cy="11" r="8"></circle>
+            <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+          </svg>
+          <input id="searchInput" type="text" placeholder="Поиск заметок, #тегов..." class="w-full bg-obs-card text-sm text-obs-text placeholder-obs-muted pl-8 pr-7 py-1.5 rounded-lg border border-obs-border focus:outline-none focus:border-obs-accent transition" />
+          <button id="clearSearchBtn" onclick="clearSearch()" class="hidden absolute right-2 top-1/2 -translate-y-1/2 text-obs-muted hover:text-white">
+            <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+          </button>
+        </div>
+        <!-- Активный фильтр по тегу -->
+        <div id="activeTagFilter" class="hidden mt-2 flex items-center justify-between bg-purple-900/30 border border-purple-500/30 rounded-lg px-2.5 py-1 text-xs">
+          <span class="text-purple-300">Фильтр: <strong id="activeTagName"></strong></span>
+          <button onclick="setTagFilter(null)" class="text-purple-300 hover:text-white ml-2">✕</button>
+        </div>
+      </div>
+
+      <!-- Список заметок и тегов -->
+      <div class="flex-1 overflow-y-auto p-2 space-y-4">
+        <!-- Заметки -->
+        <div>
+          <div class="px-2 mb-1.5 flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-obs-muted">
+            <span>Заметки</span>
+            <span id="notesCountBadge" class="bg-obs-card px-1.5 py-0.5 rounded text-[10px]">0</span>
+          </div>
+          <div id="notesList" class="space-y-0.5"></div>
+        </div>
+
+        <!-- Теги -->
+        <div>
+          <div class="px-2 mb-1.5 text-[11px] font-semibold uppercase tracking-wider text-obs-muted">
+            Теги
+          </div>
+          <div id="tagsList" class="px-1.5 flex flex-wrap gap-1.5"></div>
+        </div>
+      </div>
+
+      <!-- Нижняя панель действий (Экспорт / Импорт / Сброс) -->
+      <div class="p-2.5 border-t border-obs-border bg-obs-sidebar shrink-0 space-y-1.5">
+        <div class="grid grid-cols-2 gap-1.5">
+          <button onclick="exportVault()" class="flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg bg-obs-card hover:bg-obs-hover border border-obs-border text-xs text-obs-text transition" title="Экспорт базы в JSON">
+            <svg class="w-3.5 h-3.5 text-purple-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="7 10 12 15 17 10"></polyline><line x1="12" y1="15" x2="12" y2="3"></line></svg>
+            <span>Экспорт</span>
+          </button>
+          <button onclick="document.getElementById('importFileInput').click()" class="flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg bg-obs-card hover:bg-obs-hover border border-obs-border text-xs text-obs-text transition" title="Импорт базы из JSON">
+            <svg class="w-3.5 h-3.5 text-purple-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path><polyline points="17 8 12 3 7 8"></polyline><line x1="12" y1="3" x2="12" y2="15"></line></svg>
+            <span>Импорт</span>
+          </button>
+          <input id="importFileInput" type="file" accept=".json" class="hidden" onchange="importVault(event)" />
+        </div>
+        <button onclick="confirmResetDemo()" class="w-full flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-lg hover:bg-red-950/40 text-obs-muted hover:text-red-400 text-xs transition">
+          <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="1 4 1 10 7 10"></polyline><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"></path></svg>
+          <span>Сбросить демо-базу</span>
+        </button>
+      </div>
+    </aside>
+
+    <!-- ==================== ЦЕНТРАЛЬНАЯ ОБЛАСТЬ (РЕДАКТОР) ==================== -->
+    <main class="flex-1 flex flex-col min-w-0 bg-obs-bg">
+      <!-- Верхняя панель (Заголовок и режимы просмотра) -->
+      <header class="h-12 px-3 border-b border-obs-border flex items-center justify-between gap-2 shrink-0 bg-obs-bg">
+        <div class="flex items-center gap-2 min-w-0 flex-1">
+          <!-- Кнопка левого сайдбара -->
+          <button onclick="toggleLeftSidebar()" title="Проводник" class="p-1.5 rounded-lg hover:bg-obs-hover text-obs-muted hover:text-white transition shrink-0">
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><line x1="9" y1="3" x2="9" y2="21"></line></svg>
+          </button>
+          <!-- Редактируемый заголовок заметки -->
+          <input id="noteTitleInput" type="text" placeholder="Название заметки..." class="bg-transparent text-base sm:text-lg font-semibold text-white focus:outline-none truncate w-full select-text" />
+        </div>
+
+        <!-- Переключатель режимов -->
+        <div class="flex items-center gap-1 bg-obs-sidebar p-1 rounded-lg border border-obs-border shrink-0">
+          <button data-mode="split" onclick="setViewMode('split')" class="mode-btn px-2 sm:px-2.5 py-1 rounded-md text-xs font-medium transition">Сплит</button>
+          <button data-mode="edit" onclick="setViewMode('edit')" class="mode-btn px-2 sm:px-2.5 py-1 rounded-md text-xs font-medium transition">Редактор</button>
+          <button data-mode="preview" onclick="setViewMode('preview')" class="mode-btn px-2 sm:px-2.5 py-1 rounded-md text-xs font-medium transition">Просмотр</button>
+          <button data-mode="graph" onclick="setViewMode('graph')" class="mode-btn px-2 sm:px-2.5 py-1 rounded-md text-xs font-medium transition">Граф</button>
+        </div>
+
+        <!-- Кнопка правого сайдбара -->
+        <button onclick="toggleRightSidebar()" title="Граф и связи" class="p-1.5 rounded-lg hover:bg-obs-hover text-obs-muted hover:text-white transition shrink-0">
+          <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><line x1="15" y1="3" x2="15" y2="21"></line></svg>
+        </button>
+      </header>
+
+      <!-- Панель быстрого форматирования -->
+      <div id="formattingToolbar" class="px-3 py-1.5 border-b border-obs-border bg-obs-sidebar/50 flex items-center gap-1 overflow-x-auto shrink-0">
+        <button onclick="insertFormat('**', '**')" title="Жирный" class="px-2 py-1 rounded hover:bg-obs-hover text-xs font-bold text-obs-text transition">B</button>
+        <button onclick="insertFormat('*', '*')" title="Курсив" class="px-2 py-1 rounded hover:bg-obs-hover text-xs italic text-obs-text transition">I</button>
+        <button onclick="insertFormat('~~', '~~')" title="Зачеркнутый" class="px-2 py-1 rounded hover:bg-obs-hover text-xs line-through text-obs-text transition">S</button>
+        <div class="w-px h-4 bg-obs-border mx-1"></div>
+        <button onclick="insertLinePrefix('## ')" title="Заголовок H2" class="px-2 py-1 rounded hover:bg-obs-hover text-xs font-semibold text-obs-text transition">H2</button>
+        <button onclick="insertLinePrefix('### ')" title="Заголовок H3" class="px-2 py-1 rounded hover:bg-obs-hover text-xs font-semibold text-obs-text transition">H3</button>
+        <div class="w-px h-4 bg-obs-border mx-1"></div>
+        <button onclick="insertFormat('`', '`')" title="Код" class="px-2 py-1 rounded hover:bg-obs-hover text-xs font-mono text-purple-300 transition">&lt;/&gt;</button>
+        <button onclick="insertLinePrefix('- [ ] ')" title="Чеклист" class="px-2 py-1 rounded hover:bg-obs-hover text-xs text-obs-text transition flex items-center gap-1">
+          <span>☑</span><span class="hidden sm:inline">Задача</span>
+        </button>
+        <button onclick="insertLinePrefix('> ')" title="Цитата" class="px-2 py-1 rounded hover:bg-obs-hover text-xs text-obs-text transition">❝</button>
+        <div class="w-px h-4 bg-obs-border mx-1"></div>
+        <button onclick="insertFormat('[[', ']]')" title="Вставить вики-ссылку" class="px-2 py-1 rounded bg-purple-900/30 hover:bg-purple-800/50 border border-purple-500/30 text-xs text-purple-300 transition font-mono">
+          [[Ссылка]]
+        </button>
+      </div>
+
+      <!-- Рабочая область (Сплит / Редактор / Просмотр / Полноэкранный Граф) -->
+      <div class="flex-1 flex min-h-0 relative overflow-hidden">
+        <!-- Редактор Markdown -->
+        <div id="editorPane" class="flex-1 flex flex-col min-w-0 border-r border-obs-border">
+          <textarea id="markdownEditor" spellcheck="false" placeholder="Начните писать заметку в Markdown... Используйте [[Название]] для связей и #тег для тегов." class="flex-1 w-full h-full bg-obs-bg text-obs-text font-mono text-sm leading-relaxed p-5 sm:p-6 resize-none focus:outline-none select-text"></textarea>
+        </div>
+
+        <!-- Живое превью -->
+        <div id="previewPane" class="flex-1 overflow-y-auto p-5 sm:p-7 select-text">
+          <div id="markdownPreview" class="md-preview max-w-3xl mx-auto"></div>
+        </div>
+
+        <!-- Полноэкранный Граф -->
+        <div id="fullGraphPane" class="hidden flex-1 relative bg-[#141416]">
+          <canvas id="fullGraphCanvas" class="w-full h-full block cursor-grab active:cursor-grabbing"></canvas>
+          <div class="absolute bottom-4 right-4 flex items-center gap-1.5 bg-obs-sidebar/90 backdrop-blur border border-obs-border p-1.5 rounded-xl shadow-lg">
+            <button onclick="zoomGraph(1.2)" class="p-1.5 rounded-lg hover:bg-obs-hover text-obs-text text-xs font-bold" title="Приблизить">+</button>
+            <button onclick="zoomGraph(0.8)" class="p-1.5 rounded-lg hover:bg-obs-hover text-obs-text text-xs font-bold" title="Отдалить">−</button>
+            <button onclick="resetGraphView()" class="px-2 py-1 rounded-lg hover:bg-obs-hover text-obs-muted hover:text-white text-xs" title="Сбросить камеру">Сброс</button>
+          </div>
+          <div class="absolute top-4 left-4 bg-obs-sidebar/85 backdrop-blur border border-obs-border px-3 py-1.5 rounded-xl text-xs text-obs-muted">
+            Перетаскивайте узлы • Клик — открыть заметку • Колёсико — масштаб
+          </div>
+        </div>
+      </div>
+
+      <!-- Статус-бар -->
+      <footer class="h-7 px-3 bg-obs-sidebar border-t border-obs-border flex items-center justify-between text-[11px] text-obs-muted shrink-0">
+        <div class="flex items-center gap-3">
+          <span id="statusWords">0 слов</span>
+          <span id="statusChars" class="hidden sm:inline">0 символов</span>
+          <span id="statusLinks">0 ссылок</span>
+        </div>
+        <div class="flex items-center gap-1.5">
+          <span id="syncDot" class="w-2 h-2 rounded-full bg-emerald-500"></span>
+          <span id="syncStatusText">Синхронизировано</span>
+        </div>
+      </footer>
+    </main>
+
+    <!-- ==================== ПРАВЫЙ САЙДБАР (ГРАФ, ОБРАТНЫЕ ССЫЛКИ, ОГЛАВЛЕНИЕ) ==================== -->
+    <aside id="rightSidebar" class="fixed lg:static inset-y-0 right-0 z-40 w-80 bg-obs-sidebar border-l border-obs-border flex flex-col transition-transform duration-200 translate-x-full lg:translate-x-0 shrink-0">
+      <!-- Мини-граф -->
+      <div class="h-60 border-b border-obs-border flex flex-col shrink-0">
+        <div class="h-9 px-3 flex items-center justify-between border-b border-obs-border/60">
+          <span class="text-xs font-semibold uppercase tracking-wider text-obs-muted flex items-center gap-1.5">
+            <span class="w-2 h-2 rounded-full bg-purple-500"></span>
+            Граф связей
+          </span>
+          <div class="flex items-center gap-1">
+            <button onclick="resetGraphView()" title="Сбросить вид" class="p-1 rounded hover:bg-obs-hover text-obs-muted hover:text-white text-[11px]">↺</button>
+            <button onclick="setViewMode('graph')" title="На весь экран" class="p-1 rounded hover:bg-obs-hover text-obs-muted hover:text-white">
+              <svg class="w-3.5 h-3.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
+            </button>
+          </div>
+        </div>
+        <div class="flex-1 relative bg-[#131315] overflow-hidden">
+          <canvas id="miniGraphCanvas" class="w-full h-full block cursor-grab active:cursor-grabbing"></canvas>
+        </div>
+      </div>
+
+      <!-- Обратные ссылки и Оглавление -->
+      <div class="flex-1 overflow-y-auto divide-y divide-obs-border">
+        <!-- Обратные ссылки (Backlinks) -->
+        <div class="p-3">
+          <div class="flex items-center justify-between mb-2">
+            <span class="text-xs font-semibold uppercase tracking-wider text-obs-muted">Обратные ссылки</span>
+            <span id="backlinksCount" class="text-[10px] bg-obs-card px-1.5 py-0.5 rounded text-purple-300">0</span>
+          </div>
+          <div id="backlinksList" class="space-y-2"></div>
+        </div>
+
+        <!-- Оглавление (Outline) -->
+        <div class="p-3">
+          <div class="text-xs font-semibold uppercase tracking-wider text-obs-muted mb-2">Оглавление</div>
+          <div id="outlineList" class="space-y-1"></div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- ==================== МОДАЛЬНОЕ ОКНО ПОДТВЕРЖДЕНИЯ ==================== -->
+  <div id="confirmModal" class="fixed inset-0 bg-black/70 backdrop-blur-sm z-50 hidden items-center justify-center p-4">
+    <div class="bg-obs-sidebar border border-obs-border rounded-2xl max-w-sm w-full p-5 shadow-2xl">
+      <h3 id="confirmTitle" class="text-base font-semibold text-white mb-2">Подтверждение</h3>
+      <p id="confirmMessage" class="text-sm text-obs-muted mb-5"></p>
+      <div class="flex justify-end gap-2">
+        <button onclick="closeConfirmModal()" class="px-3.5 py-1.5 rounded-lg bg-obs-card hover:bg-obs-hover text-sm text-obs-text transition">Отмена</button>
+        <button id="confirmActionBtn" class="px-3.5 py-1.5 rounded-lg bg-red-600 hover:bg-red-500 text-sm text-white font-medium transition">Подтвердить</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== ТОСТ-УВЕДОМЛЕНИЕ ==================== -->
+  <div id="toast" class="fixed bottom-10 left-1/2 -translate-x-1/2 z-50 bg-obs-card border border-purple-500/40 text-white text-xs font-medium px-4 py-2 rounded-full shadow-xl opacity-0 pointer-events-none transition-opacity duration-200"></div>
+
+  <script>
+    // =========================================================================
+    // 1. ДЕМО-ДАННЫЕ И СОСТОЯНИЕ ПРИЛОЖЕНИЯ
+    // =========================================================================
+    const STORAGE_KEY = 'obsidian_web_vault_v1';
+    const SYNC_CHANNEL_NAME = 'obsidian_web_realtime_sync';
+
+    const DEFAULT_NOTES = [
+      {
+        id: 'welcome',
+        title: 'Добро пожаловать',
+        updatedAt: Date.now(),
+        content: `# Добро пожаловать в Obsidian Web ✦
+
+Это ваша интерактивная **база знаний в реальном времени**, вдохновлённая Obsidian и готовая к мгновенному деплою на **Vercel**.
+
+## Что здесь работает прямо сейчас?
+- **Редактор в реальном времени**: всё, что вы печатаете слева, мгновенно рендерится справа.
+- **Живой граф связей**: попробуйте дописать новую ссылку вида \`[[Новая идея]]\` — она тут же появится на графе!
+- **Синхронизация между вкладками**: откройте этот сайт в соседней вкладке и начните печатать — изменения обновляются синхронно через \`BroadcastChannel\`.
+
+## С чего начать?
+1. Посмотрите [[Архитектура Vercel]] — как развернуть и масштабировать этот проект.
+2. Изучите [[Шпаргалка Markdown]] для примеров форматирования.
+3. Загляните в [[Идеи проекта]] и попробуйте покликать чекбоксы прямо в режиме просмотра!
+
+> Совет: кликните по любой [[несуществующей ссылке]], чтобы автоматически создать новую заметку.
+
+#старт #база`
+      },
+      {
+        id: 'vercel-arch',
+        title: 'Архитектура Vercel',
+        updatedAt: Date.now() - 1000,
+        content: `# Архитектура Vercel
+
+Этот сайт представляет собой **Zero-Build** приложение, которое можно опубликовать на Vercel за 10 секунд.
+
+## Как задеплоить на Vercel
+1. Создайте репозиторий на GitHub и загрузите этот файл как \`index.html\`.
+2. Подключите репозиторий в панели Vercel.
+3. Нажмите **Deploy** — сайт сразу заработает на глобальном Edge CDN.
+
+## Масштабирование до мультиплеера
+Если вы захотите добавить совместное редактирование между разными устройствами и пользователями:
+- **Хранилище**: Supabase (PostgreSQL + Realtime) или Firebase.
+- **CRDT-синхронизация**: Yjs + Liveblocks / PartyKit.
+- Подробнее о выборе инструментов читайте в [[Стек технологий]].
+
+Вернуться назад: [[Добро пожаловать]]
+
+#vercel #архитектура`
+      },
+      {
+        id: 'tech-stack',
+        title: 'Стек технологий',
+        updatedAt: Date.now() - 2000,
+        content: `# Стек технологий
+
+Для продакшн-версии Obsidian-подобного веб-приложения идеально подходит следующий стек:
+
+## Фронтенд
+- **Next.js (App Router)** — идеальная интеграция с [[Архитектура Vercel]].
+- **CodeMirror 6** — мощный текстовый редактор с подсветкой Markdown.
+- **Tailwind CSS** — быстрая и чистая стилизация тёмной темы.
+- **HTML5 Canvas / D3-force** — плавный физический граф знаний.
+
+## Реальное время
+\`\`\`javascript
+// Пример синхронизации в реальном времени
+const channel = new BroadcastChannel('obsidian_web_realtime_sync');
+channel.postMessage({ type: 'SYNC_VAULT', notes });
+\`\`\`
+
+#разработка`
+      },
+      {
+        id: 'markdown-cheatsheet',
+        title: 'Шпаргалка Markdown',
+        updatedAt: Date.now() - 3000,
+        content: `# Шпаргалка Markdown
+
+Быстрый справочник по синтаксису, поддерживаемому в **Obsidian Web**.
+
+## Текст и выделение
+- **Жирный текст** (\`**текст**\`)
+- *Курсив* (\`*текст*\`)
+- ~~Зачёркнутый~~ (\`~~текст~~\`)
+- \`Встроенный код\`
+
+## Интерактивные чеклисты
+Кликните по галочке в окне просмотра — исходный Markdown обновится сам:
+- [x] Поддержка заголовков H1–H3
+- [x] Вики-ссылки вида [[Добро пожаловать]]
+- [ ] Добавить свои заметки и теги
+
+## Блок кода
+\`\`\`js
+function helloObsidian() {
+  console.log("Связывайте мысли в реальном времени!");
+}
+\`\`\`
+
+---
+
+#гайд`
+      },
+      {
+        id: 'project-ideas',
+        title: 'Идеи проекта',
+        updatedAt: Date.now() - 4000,
+        content: `# Идеи проекта
+
+Список функций для развития нашей веб-базы знаний:
+
+## Дорожная карта
+- [x] Тёмная тема в стиле Obsidian
+- [x] Живой граф связей на Canvas с перетаскиванием
+- [x] Обратные ссылки (Backlinks) и Оглавление
+- [x] Автосохранение в LocalStorage и синхронизация вкладок
+- [ ] Облачная синхронизация через Supabase (см. [[Стек технологий]])
+- [ ] Публикация отдельных заметок по публичной ссылке
+
+Связано с: [[Добро пожаловать]], [[Стек технологий]]
+
+#идеи`
+      }
+    ];
+
+    let state = {
+      notes: [],
+      activeNoteId: null,
+      searchQuery: '',
+      tagFilter: null,
+      viewMode: 'split', // 'split' | 'edit' | 'preview' | 'graph'
+      leftSidebarOpen: true,
+      rightSidebarOpen: true
+    };
+
+    // BroadcastChannel для синхронизации между вкладками в реальном времени
+    let syncChannel = null;
+    try {
+      syncChannel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+      syncChannel.onmessage = (event) => {
+        if (event.data && event.data.type === 'VAULT_UPDATED') {
+          state.notes = event.data.notes;
+          if (!state.notes.find(n => n.id === state.activeNoteId)) {
+            state.activeNoteId = state.notes[0]?.id || null;
+          }
+          renderAll(true);
+          showSyncPulse('Синхронизировано (вкладка)');
+        }
+      };
+    } catch (e) {
+      console.warn('BroadcastChannel не поддерживается в этом окружении.');
+    }
+
+    // =========================================================================
+    // 2. ХРАНИЛИЩЕ И СИНХРОНИЗАЦИЯ
+    // =========================================================================
+    function loadVault() {
+      try {
+        const saved = localStorage.getItem(STORAGE_KEY);
+        if (saved) {
+          const parsed = JSON.parse(saved);
+          if (Array.isArray(parsed) && parsed.length > 0) {
+            state.notes = parsed;
+            state.activeNoteId = state.notes[0].id;
+            return;
+          }
+        }
+      } catch (e) {
+        console.error('Ошибка чтения localStorage:', e);
+      }
+      state.notes = JSON.parse(JSON.stringify(DEFAULT_NOTES));
+      state.activeNoteId = state.notes[0].id;
+      saveVault(false);
+    }
+
+    function saveVault(broadcast = true) {
+      try {
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(state.notes));
+        if (broadcast && syncChannel) {
+          syncChannel.postMessage({ type: 'VAULT_UPDATED', notes: state.notes });
+        }
+        showSyncPulse('Синхронизировано');
+      } catch (e) {
+        console.error('Ошибка сохранения:', e);
+      }
+    }
+
+    let syncTimeout;
+    function showSyncPulse(text) {
+      const dot = document.getElementById('syncDot');
+      const label = document.getElementById('syncStatusText');
+      if (!dot || !label) return;
+      dot.className = 'w-2 h-2 rounded-full bg-purple-400 animate-pulse';
+      label.textContent = 'Сохранение...';
+      clearTimeout(syncTimeout);
+      syncTimeout = setTimeout(() => {
+        dot.className = 'w-2 h-2 rounded-full bg-emerald-500';
+        label.textContent = text;
+      }, 300);
+    }
+
+    // =========================================================================
+    // 3. ПАРСЕР MARKDOWN, ВИКИ-ССЫЛОК И ТЕГОВ
+    // =========================================================================
+    function escapeHtml(str) {
+      return str
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;');
+    }
+
+    function extractWikilinks(content) {
+      const regex = /\[\[([^\[\]]+)\]\]/g;
+      const links = [];
+      let match;
+      while ((match = regex.exec(content)) !== null) {
+        const target = match[1].trim();
+        if (target && !links.includes(target)) links.push(target);
+      }
+      return links;
+    }
+
+    function extractTags(content) {
+      // Ищем #теги вне блоков кода
+      const cleaned = content.replace(/```[\s\S]*?```/g, '').replace(/`[^`]+`/g, '');
+      const regex = /(^|\s)(#[а-яА-ЯёЁa-zA-Z0-9_-]+)/g;
+      const tags = [];
+      let match;
+      while ((match = regex.exec(cleaned)) !== null) {
+        const tag = match[2].toLowerCase();
+        if (!tags.includes(tag)) tags.push(tag);
+      }
+      return tags;
+    }
+
+    function extractHeadings(content) {
+      const lines = content.split('\n');
+      const headings = [];
+      let inCode = false;
+      lines.forEach((line, idx) => {
+        if (line.trim().startsWith('```')) {
+          inCode = !inCode;
+          return;
+        }
+        if (inCode) return;
+        const m = line.match(/^(#{1,3})\s+(.+)$/);
+        if (m) {
+          headings.push({
+            level: m[1].length,
+            text: m[2].trim(),
+            id: `heading-${idx}`
+          });
+        }
+      });
+      return headings;
+    }
+
+    function renderInlineMarkdown(text) {
+      let html = escapeHtml(text);
+
+      // Встроенный код
+      html = html.replace(/`([^`]+)`/g, '<code class="inline-code">$1</code>');
+
+      // Вики-ссылки [[Название]]
+      html = html.replace(/\[\[([^\[\]]+)\]\]/g, (_, rawTitle) => {
+        const title = rawTitle.trim();
+        const exists = state.notes.some(n => n.title.toLowerCase() === title.toLowerCase());
+        const cls = exists ? 'wikilink' : 'wikilink unresolved';
+        const safeTitle = title.replace(/'/g, "\\'");
+        return `<a class="${cls}" onclick="openOrCreateNoteByTitle('${safeTitle}')">${title}</a>`;
+      });
+
+      // Жирный, курсив, зачеркнутый
+      html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+      html = html.replace(/\*([^*]+)\*/g, '<em>$1</em>');
+      html = html.replace(/~~([^~]+)~~/g, '<del>$1</del>');
+
+      // Теги #тег
+      html = html.replace(/(^|\s)(#[а-яА-ЯёЁa-zA-Z0-9_-]+)/g, (_, space, tag) => {
+        return `${space}<span class="tag-pill" onclick="setTagFilter('${tag.toLowerCase()}')">${tag}</span>`;
+      });
+
+      return html;
+    }
+
+    function parseMarkdown(content) {
+      const lines = content.split('\n');
+      let html = '';
+      let inCodeBlock = false;
+      let codeBuffer = [];
+      let inUl = false;
+      let inOl = false;
+
+      const closeLists = () => {
+        if (inUl) { html += '</ul>'; inUl = false; }
+        if (inOl) { html += '</ol>'; inOl = false; }
+      };
+
+      lines.forEach((line, lineIndex) => {
+        // Блок кода ```
+        if (line.trim().startsWith('```')) {
+          closeLists();
+          if (!inCodeBlock) {
+            inCodeBlock = true;
+            codeBuffer = [];
+          } else {
+            html += `<pre><code>${escapeHtml(codeBuffer.join('\n'))}</code></pre>`;
+            inCodeBlock = false;
+          }
+          return;
+        }
+
+        if (inCodeBlock) {
+          codeBuffer.push(line);
+          return;
+        }
+
+        const trimmed = line.trim();
+
+        // Пустая строка
+        if (!trimmed) {
+          closeLists();
+          return;
+        }
+
+        // Горизонтальная линия
+        if (/^---+$/.test(trimmed)) {
+          closeLists();
+          html += '<hr />';
+          return;
+        }
+
+        // Заголовки H1-H3
+        const headingMatch = line.match(/^(#{1,3})\s+(.+)$/);
+        if (headingMatch) {
+          closeLists();
+          const lvl = headingMatch[1].length;
+          html += `<h${lvl} id="heading-${lineIndex}">${renderInlineMarkdown(headingMatch[2])}</h${lvl}>`;
+          return;
+        }
+
+        // Цитата
+        if (trimmed.startsWith('> ')) {
+          closeLists();
+          html += `<blockquote>${renderInlineMarkdown(trimmed.slice(2))}</blockquote>`;
+          return;
+        }
+
+        // Чекбокс - [ ] или - [x]
+        const taskMatch = line.match(/^\s*[-*]\s+\[([ xX])\]\s+(.*)$/);
+        if (taskMatch) {
+          if (inOl) { html += '</ol>'; inOl = false; }
+          if (!inUl) { html += '<ul>'; inUl = true; }
+          const checked = taskMatch[1].toLowerCase() === 'x';
+          const textCls = checked ? 'line-through text-obs-muted' : '';
+          html += `<li class="task-item">
+            <input type="checkbox" class="md-checkbox" ${checked ? 'checked' : ''} onchange="toggleCheckbox(${lineIndex})" />
+            <span class="${textCls}">${renderInlineMarkdown(taskMatch[2])}</span>
+          </li>`;
+          return;
+        }
+
+        // Маркированный список
+        const ulMatch = line.match(/^\s*[-*]\s+(.*)$/);
+        if (ulMatch) {
+          if (inOl) { html += '</ol>'; inOl = false; }
+          if (!inUl) { html += '<ul>'; inUl = true; }
+          html += `<li>${renderInlineMarkdown(ulMatch[1])}</li>`;
+          return;
+        }
+
+        // Нумерованный список
+        const olMatch = line.match(/^\s*\d+\.\s+(.*)$/);
+        if (olMatch) {
+          if (inUl) { html += '</ul>'; inUl = false; }
+          if (!inOl) { html += '<ol>'; inOl = true; }
+          html += `<li>${renderInlineMarkdown(olMatch[1])}</li>`;
+          return;
+        }
+
+        // Обычный параграф
+        closeLists();
+        html += `<p>${renderInlineMarkdown(line)}</p>`;
+      });
+
+      closeLists();
+      if (inCodeBlock) {
+        html += `<pre><code>${escapeHtml(codeBuffer.join('\n'))}</code></pre>`;
+      }
+
+      return html || '<p class="text-obs-muted italic">Пустая заметка. Начните печатать...</p>';
+    }
+
+    // Переключение чекбокса прямо из превью
+    function toggleCheckbox(lineIndex) {
+      const note = getActiveNote();
+      if (!note) return;
+      const lines = note.content.split('\n');
+      if (lines[lineIndex] !== undefined) {
+        if (/\[ \]/.test(lines[lineIndex])) {
+          lines[lineIndex] = lines[lineIndex].replace('[ ]', '[x]');
+        } else if (/\[[xX]\]/.test(lines[lineIndex])) {
+          lines[lineIndex] = lines[lineIndex].replace(/\[[xX]\]/, '[ ]');
+        }
+        note.content = lines.join('\n');
+        note.updatedAt = Date.now();
+        document.getElementById('markdownEditor').value = note.content;
+        saveVault();
+        renderPreviewAndRightPanels();
+      }
+    }
+
+    // =========================================================================
+    // 4. УПРАВЛЕНИЕ ЗАМЕТКАМИ
+    // =========================================================================
+    function getActiveNote() {
+      return state.notes.find(n => n.id === state.activeNoteId) || null;
+    }
+
+    function selectNote(id) {
+      state.activeNoteId = id;
+      if (state.viewMode === 'graph') {
+        setViewMode('split');
+      }
+      renderAll();
+      closeMobileSidebars();
+    }
+
+    function createNewNote(initialTitle = '') {
+      const baseTitle = initialTitle || 'Новая заметка';
+      let title = baseTitle;
+      let counter = 1;
+      while (state.notes.some(n => n.title.toLowerCase() === title.toLowerCase())) {
+        title = `${baseTitle} ${counter++}`;
+      }
+      const newNote = {
+        id: 'note_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
+        title,
+        content: `# ${title}\n\n`,
+        updatedAt: Date.now()
+      };
+      state.notes.unshift(newNote);
+      state.activeNoteId = newNote.id;
+      saveVault();
+      if (state.viewMode === 'graph') setViewMode('split');
+      renderAll();
+      document.getElementById('noteTitleInput').focus();
+      showToast(`Создана заметка «${title}»`);
+    }
+
+    function openOrCreateNoteByTitle(title) {
+      const existing = state.notes.find(n => n.title.toLowerCase() === title.toLowerCase());
+      if (existing) {
+        selectNote(existing.id);
+      } else {
+        createNewNote(title);
+      }
+    }
+
+    function confirmDeleteNote(id, event) {
+      if (event) event.stopPropagation();
+      const note = state.notes.find(n => n.id === id);
+      if (!note) return;
+      openConfirmModal(
+        'Удалить заметку?',
+        `Заметка «${note.title}» будет удалена без возможности восстановления.`,
+        () => {
+          state.notes = state.notes.filter(n => n.id !== id);
+          if (state.activeNoteId === id) {
+            state.activeNoteId = state.notes[0]?.id || null;
+          }
+          if (state.notes.length === 0) {
+            createNewNote('Новая заметка');
+          } else {
+            saveVault();
+            renderAll();
+          }
+          showToast(`Удалена заметка «${note.title}»`);
+        }
+      );
+    }
+
+    // =========================================================================
+    // 5. РЕНДЕРИНГ ИНТЕРФЕЙСА
+    // =========================================================================
+    function renderAll(fromExternalSync = false) {
+      renderSidebar();
+      renderEditor(fromExternalSync);
+      renderPreviewAndRightPanels();
+      syncGraphData();
+    }
+
+    function renderSidebar() {
+      const notesListEl = document.getElementById('notesList');
+      const tagsListEl = document.getElementById('tagsList');
+      const q = state.searchQuery.trim().toLowerCase();
+
+      // Сбор всех тегов
+      const tagCounts = {};
+      state.notes.forEach(note => {
+        extractTags(note.content).forEach(tag => {
+          tagCounts[tag] = (tagCounts[tag] || 0) + 1;
+        });
+      });
+
+      // Фильтрация заметок
+      const filtered = state.notes.filter(note => {
+        const matchesQuery = !q ||
+          note.title.toLowerCase().includes(q) ||
+          note.content.toLowerCase().includes(q);
+        const matchesTag = !state.tagFilter ||
+          extractTags(note.content).includes(state.tagFilter);
+        return matchesQuery && matchesTag;
+      });
+
+      document.getElementById('notesCountBadge').textContent = filtered.length;
+
+      // Рендер списка заметок
+      if (filtered.length === 0) {
+        notesListEl.innerHTML = `<div class="px-2 py-4 text-center text-xs text-obs-muted">Ничего не найдено</div>`;
+      } else {
+        notesListEl.innerHTML = filtered.map(note => {
+          const isActive = note.id === state.activeNoteId;
+          const linkCount = extractWikilinks(note.content).length;
+          return `
+            <div onclick="selectNote('${note.id}')" class="group flex items-center justify-between px-2.5 py-2 rounded-lg cursor-pointer transition ${isActive ? 'bg-obs-accent/20 text-white border border-obs-accent/40' : 'text-obs-text hover:bg-obs-hover border border-transparent'}">
+              <div class="flex items-center gap-2 min-w-0">
+                <svg class="w-3.5 h-3.5 shrink-0 ${isActive ? 'text-purple-400' : 'text-obs-muted'}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>
+                <span class="text-sm truncate ${isActive ? 'font-medium' : ''}">${escapeHtml(note.title || 'Без названия')}</span>
+              </div>
+              <div class="flex items-center gap-1.5 shrink-0">
+                ${linkCount > 0 ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-obs-card text-obs-muted" title="Исходящие ссылки">${linkCount}</span>` : ''}
+                <button onclick="confirmDeleteNote('${note.id}', event)" title="Удалить" class="opacity-0 group-hover:opacity-100 p-1 rounded hover:bg-red-900/50 text-obs-muted hover:text-red-400 transition">
+                  <svg class="w-3 h-3" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="3 6 5 6 21 6"></polyline><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"></path></svg>
+                </button>
+              </div>
+            </div>
+          `;
+        }).join('');
+      }
+
+      // Рендер тегов
+      const sortedTags = Object.entries(tagCounts).sort((a, b) => b[1] - a[1]);
+      if (sortedTags.length === 0) {
+        tagsListEl.innerHTML = `<span class="text-xs text-obs-muted px-1">Нет тегов</span>`;
+      } else {
+        tagsListEl.innerHTML = sortedTags.map(([tag, count]) => {
+          const active = state.tagFilter === tag;
+          return `<button onclick="setTagFilter('${tag}')" class="px-2 py-0.5 rounded-full text-xs border transition ${active ? 'bg-obs-accent text-white border-purple-400' : 'bg-obs-card text-purple-300 border-obs-border hover:border-purple-500/50'}">${escapeHtml(tag)} <span class="opacity-60 text-[10px] ml-0.5">${count}</span></button>`;
+        }).join('');
+      }
+    }
+
+    function renderEditor(fromExternalSync = false) {
+      const note = getActiveNote();
+      const titleInput = document.getElementById('noteTitleInput');
+      const editor = document.getElementById('markdownEditor');
+      if (!note) {
+        titleInput.value = '';
+        editor.value = '';
+        return;
+      }
+      if (!fromExternalSync || document.activeElement !== titleInput) {
+        titleInput.value = note.title;
+      }
+      if (!fromExternalSync || document.activeElement !== editor) {
+        editor.value = note.content;
+      }
+    }
+
+    function renderPreviewAndRightPanels() {
+      const note = getActiveNote();
+      const previewEl = document.getElementById('markdownPreview');
+      if (!note) {
+        previewEl.innerHTML = '';
+        return;
+      }
+
+      // Превью Markdown
+      previewEl.innerHTML = parseMarkdown(note.content);
+
+      // Статистика статус-бара
+      const words = note.content.trim() ? note.content.trim().split(/\s+/).length : 0;
+      const chars = note.content.length;
+      const links = extractWikilinks(note.content).length;
+      document.getElementById('statusWords').textContent = `${words} слов`;
+      document.getElementById('statusChars').textContent = `${chars} символов`;
+      document.getElementById('statusLinks').textContent = `${links} ссылок`;
+
+      // Обратные ссылки (Backlinks)
+      const backlinksEl = document.getElementById('backlinksList');
+      const targetLower = note.title.toLowerCase();
+      const backlinks = state.notes.filter(n =>
+        n.id !== note.id &&
+        extractWikilinks(n.content).some(l => l.toLowerCase() === targetLower)
+      );
+      document.getElementById('backlinksCount').textContent = backlinks.length;
+
+      if (backlinks.length === 0) {
+        backlinksEl.innerHTML = `<div class="text-xs text-obs-muted italic">Нет обратных ссылок</div>`;
+      } else {
+        backlinksEl.innerHTML = backlinks.map(bn => {
+          // Находим строку с упоминанием для сниппета
+          const line = bn.content.split('\n').find(l => l.toLowerCase().includes(`[[${targetLower}]]`)) || bn.content.slice(0, 80);
+          return `
+            <div onclick="selectNote('${bn.id}')" class="p-2.5 rounded-xl bg-obs-card hover:bg-obs-hover border border-obs-border cursor-pointer transition">
+              <div class="text-xs font-semibold text-purple-300 mb-1">${escapeHtml(bn.title)}</div>
+              <div class="text-[11px] text-obs-muted line-clamp-2">${escapeHtml(line)}</div>
+            </div>
+          `;
+        }).join('');
+      }
+
+      // Оглавление (Outline)
+      const outlineEl = document.getElementById('outlineList');
+      const headings = extractHeadings(note.content);
+      if (headings.length === 0) {
+        outlineEl.innerHTML = `<div class="text-xs text-obs-muted italic">Нет заголовков</div>`;
+      } else {
+        outlineEl.innerHTML = headings.map(h => {
+          const pad = h.level === 1 ? 'pl-1 font-medium text-obs-text' : h.level === 2 ? 'pl-4 text-obs-muted' : 'pl-7 text-obs-muted text-[11px]';
+          return `<div onclick="scrollToHeading('${h.id}')" class="text-xs py-1 px-2 rounded hover:bg-obs-hover hover:text-white cursor-pointer truncate transition ${pad}">${escapeHtml(h.text)}</div>`;
+        }).join('');
+      }
+    }
+
+    function scrollToHeading(id) {
+      const el = document.getElementById(id);
+      if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+
+    // =========================================================================
+    // 6. РЕЖИМЫ ПРОСМОТРА, ФОРМАТИРОВАНИЕ И ПОИСК
+    // =========================================================================
+    function setViewMode(mode) {
+      state.viewMode = mode;
+      const editorPane = document.getElementById('editorPane');
+      const previewPane = document.getElementById('previewPane');
+      const fullGraphPane = document.getElementById('fullGraphPane');
+      const toolbar = document.getElementById('formattingToolbar');
+
+      editorPane.classList.toggle('hidden', mode === 'preview' || mode === 'graph');
+      previewPane.classList.toggle('hidden', mode === 'edit' || mode === 'graph');
+      fullGraphPane.classList.toggle('hidden', mode !== 'graph');
+      toolbar.classList.toggle('hidden', mode === 'preview' || mode === 'graph');
+
+      document.querySelectorAll('.mode-btn').forEach(btn => {
+        const active = btn.dataset.mode === mode;
+        btn.className = `mode-btn px-2 sm:px-2.5 py-1 rounded-md text-xs font-medium transition ${active ? 'bg-obs-accent text-white shadow' : 'text-obs-muted hover:text-white'}`;
+      });
+
+      resizeCanvases();
+    }
+
+    function insertFormat(before, after) {
+      const editor = document.getElementById('markdownEditor');
+      const start = editor.selectionStart;
+      const end = editor.selectionEnd;
+      const selected = editor.value.slice(start, end) || 'текст';
+      const replacement = before + selected + after;
+      editor.setRangeText(replacement, start, end, 'select');
+      editor.focus();
+      handleContentChange();
+    }
+
+    function insertLinePrefix(prefix) {
+      const editor = document.getElementById('markdownEditor');
+      const start = editor.selectionStart;
+      const lineStart = editor.value.lastIndexOf('\n', start - 1) + 1;
+      editor.setRangeText(prefix, lineStart, lineStart, 'end');
+      editor.focus();
+      handleContentChange();
+    }
+
+    function setTagFilter(tag) {
+      state.tagFilter = state.tagFilter === tag ? null : tag;
+      const badge = document.getElementById('activeTagFilter');
+      if (state.tagFilter) {
+        badge.classList.remove('hidden');
+        document.getElementById('activeTagName').textContent = state.tagFilter;
+      } else {
+        badge.classList.add('hidden');
+      }
+      renderSidebar();
+    }
+
+    function clearSearch() {
+      state.searchQuery = '';
+      document.getElementById('searchInput').value = '';
+      document.getElementById('clearSearchBtn').classList.add('hidden');
+      renderSidebar();
+    }
+
+    // Мобильные и десктопные сайдбары
+    function toggleLeftSidebar() {
+      const el = document.getElementById('leftSidebar');
+      const overlay = document.getElementById('mobileOverlay');
+      if (window.innerWidth < 1024) {
+        const isClosed = el.classList.contains('-translate-x-full');
+        el.classList.toggle('-translate-x-full', !isClosed);
+        overlay.classList.toggle('hidden', !isClosed);
+      } else {
+        el.classList.toggle('lg:hidden');
+        setTimeout(resizeCanvases, 50);
+      }
+    }
+
+    function toggleRightSidebar() {
+      const el = document.getElementById('rightSidebar');
+      const overlay = document.getElementById('mobileOverlay');
+      if (window.innerWidth < 1024) {
+        const isClosed = el.classList.contains('translate-x-full');
+        el.classList.toggle('translate-x-full', !isClosed);
+        overlay.classList.toggle('hidden', !isClosed);
+        if (isClosed) setTimeout(resizeCanvases, 220);
+      } else {
+        el.classList.toggle('lg:hidden');
+        setTimeout(resizeCanvases, 50);
+      }
+    }
+
+    function closeMobileSidebars() {
+      if (window.innerWidth < 1024) {
+        document.getElementById('leftSidebar').classList.add('-translate-x-full');
+        document.getElementById('rightSidebar').classList.add('translate-x-full');
+        document.getElementById('mobileOverlay').classList.add('hidden');
+      }
+    }
+
+    // =========================================================================
+    // 7. ЭКСПОРТ, ИМПОРТ И СБРОС
+    // =========================================================================
+    function exportVault() {
+      const dataStr = JSON.stringify(state.notes, null, 2);
+      const blob = new Blob([dataStr], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `obsidian-web-vault-${new Date().toISOString().slice(0, 10)}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast('База знаний экспортирована в JSON');
+    }
+
+    function importVault(event) {
+      const file = event.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        try {
+          const imported = JSON.parse(e.target.result);
+          if (Array.isArray(imported) && imported.length > 0 && imported[0].title !== undefined) {
+            state.notes = imported;
+            state.activeNoteId = imported[0].id;
+            saveVault();
+            renderAll();
+            showToast(`Импортировано заметок: ${imported.length}`);
+          } else {
+            showToast('Неверный формат JSON-файла');
+          }
+        } catch (err) {
+          showToast('Ошибка чтения JSON');
+        }
+      };
+      reader.readAsText(file);
+      event.target.value = '';
+    }
+
+    function confirmResetDemo() {
+      openConfirmModal(
+        'Сбросить демо-базу?',
+        'Все текущие заметки будут заменены стартовым набором заметок.',
+        () => {
+          state.notes = JSON.parse(JSON.stringify(DEFAULT_NOTES));
+          state.activeNoteId = state.notes[0].id;
+          state.tagFilter = null;
+          saveVault();
+          renderAll();
+          showToast('Демо-база восстановлена');
+        }
+      );
+    }
+
+    // Модальное окно и тост
+    let confirmCallback = null;
+    function openConfirmModal(title, message, onConfirm) {
+      document.getElementById('confirmTitle').textContent = title;
+      document.getElementById('confirmMessage').textContent = message;
+      confirmCallback = onConfirm;
+      const modal = document.getElementById('confirmModal');
+      modal.classList.remove('hidden');
+      modal.classList.add('flex');
+    }
+    function closeConfirmModal() {
+      const modal = document.getElementById('confirmModal');
+      modal.classList.add('hidden');
+      modal.classList.remove('flex');
+      confirmCallback = null;
+    }
+    document.getElementById('confirmActionBtn').addEventListener('click', () => {
+      if (confirmCallback) confirmCallback();
+      closeConfirmModal();
+    });
+
+    let toastTimer;
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.classList.remove('opacity-0');
+      clearTimeout(toastTimer);
+      toastTimer = setTimeout(() => el.classList.add('opacity-0'), 2400);
+    }
+
+    // =========================================================================
+    // 8. ИНТЕРАКТИВНЫЙ ГРАФ ЗНАНИЙ (HTML5 CANVAS FORCE-DIRECTED)
+    // =========================================================================
+    const graph = {
+      nodes: [],
+      edges: [],
+      camera: { x: 0, y: 0, zoom: 1 },
+      dragNode: null,
+      hoverNode: null,
+      isPanning: false,
+      panStart: { x: 0, y: 0 },
+      dragMoved: false
+    };
+
+    function syncGraphData() {
+      const oldMap = new Map(graph.nodes.map(n => [n.key, n]));
+      const nodeMap = new Map();
+      const edges = [];
+
+      // Добавляем существующие заметки
+      state.notes.forEach((note) => {
+        const key = note.title.toLowerCase();
+        const prev = oldMap.get(key);
+        nodeMap.set(key, {
+          key,
+          id: note.id,
+          title: note.title,
+          exists: true,
+          x: prev ? prev.x : (Math.random() - 0.5) * 180,
+          y: prev ? prev.y : (Math.random() - 0.5) * 180,
+          vx: prev ? prev.vx : 0,
+          vy: prev ? prev.vy : 0,
+          degree: 0
+        });
+      });
+
+      // Добавляем связи и несуществующие (unresolved) узлы
+      state.notes.forEach((note) => {
+        const sourceKey = note.title.toLowerCase();
+        const links = extractWikilinks(note.content);
+        links.forEach(targetTitle => {
+          const targetKey = targetTitle.toLowerCase();
+          if (sourceKey === targetKey) return;
+          if (!nodeMap.has(targetKey)) {
+            const prev = oldMap.get(targetKey);
+            nodeMap.set(targetKey, {
+              key: targetKey,
+              id: null,
+              title: targetTitle,
+              exists: false,
+              x: prev ? prev.x : (Math.random() - 0.5) * 200,
+              y: prev ? prev.y : (Math.random() - 0.5) * 200,
+              vx: prev ? prev.vx : 0,
+              vy: prev ? prev.vy : 0,
+              degree: 0
+            });
+          }
+          edges.push({ source: sourceKey, target: targetKey });
+          nodeMap.get(sourceKey).degree++;
+          nodeMap.get(targetKey).degree++;
+        });
+      });
+
+      graph.nodes = Array.from(nodeMap.values());
+      graph.edges = edges;
+    }
+
+    function stepPhysics() {
+      const nodes = graph.nodes;
+      const nodeByKey = new Map(nodes.map(n => [n.key, n]));
+
+      // Отталкивание между узлами
+      for (let i = 0; i < nodes.length; i++) {
+        for (let j = i + 1; j < nodes.length; j++) {
+          const a = nodes[i], b = nodes[j];
+          let dx = b.x - a.x;
+          let dy = b.y - a.y;
+          let distSq = dx * dx + dy * dy + 0.1;
+          let dist = Math.sqrt(distSq);
+          let force = 1800 / distSq;
+          let fx = (dx / dist) * force;
+          let fy = (dy / dist) * force;
+          if (a !== graph.dragNode) { a.vx -= fx; a.vy -= fy; }
+          if (b !== graph.dragNode) { b.vx += fx; b.vy += fy; }
+        }
+      }
+
+      // Притяжение по связям (пружины)
+      graph.edges.forEach(e => {
+        const a = nodeByKey.get(e.source);
+        const b = nodeByKey.get(e.target);
+        if (!a || !b) return;
+        const dx = b.x - a.x;
+        const dy = b.y - a.y;
+        const dist = Math.sqrt(dx * dx + dy * dy) || 1;
+        const desired = 95;
+        const force = (dist - desired) * 0.025;
+        const fx = (dx / dist) * force;
+        const fy = (dy / dist) * force;
+        if (a !== graph.dragNode) { a.vx += fx; a.vy += fy; }
+        if (b !== graph.dragNode) { b.vx -= fx; b.vy -= fy; }
+      });
+
+      // Гравитация к центру и затухание
+      nodes.forEach(n => {
+        if (n === graph.dragNode) return;
+        n.vx += -n.x * 0.008;
+        n.vy += -n.y * 0.008;
+        n.vx *= 0.85;
+        n.vy *= 0.85;
+        n.x += n.vx;
+        n.y += n.vy;
+      });
+    }
+
+    function drawGraphOnCanvas(canvas) {
+      if (!canvas || canvas.offsetParent === null) return;
+      const ctx = canvas.getContext('2d');
+      const dpr = window.devicePixelRatio || 1;
+      const w = canvas.width / dpr;
+      const h = canvas.height / dpr;
+
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.clearRect(0, 0, w, h);
+
+      ctx.translate(w / 2 + graph.camera.x, h / 2 + graph.camera.y);
+      ctx.scale(graph.camera.zoom, graph.camera.zoom);
+
+      const nodeByKey = new Map(graph.nodes.map(n => [n.key, n]));
+      const activeNote = getActiveNote();
+      const activeKey = activeNote ? activeNote.title.toLowerCase() : null;
+
+      // Соседи при наведении
+      const connectedToHover = new Set();
+      if (graph.hoverNode) {
+        connectedToHover.add(graph.hoverNode.key);
+        graph.edges.forEach(e => {
+          if (e.source === graph.hoverNode.key) connectedToHover.add(e.target);
+          if (e.target === graph.hoverNode.key) connectedToHover.add(e.source);
+        });
+      }
+
+      // Рисуем связи
+      graph.edges.forEach(e => {
+        const a = nodeByKey.get(e.source);
+        const b = nodeByKey.get(e.target);
+        if (!a || !b) return;
+        const isHighlighted = graph.hoverNode && (e.source === graph.hoverNode.key || e.target === graph.hoverNode.key);
+        ctx.beginPath();
+        ctx.moveTo(a.x, a.y);
+        ctx.lineTo(b.x, b.y);
+        ctx.strokeStyle = isHighlighted ? '#a855f7' : (graph.hoverNode ? 'rgba(113,113,122,0.18)' : 'rgba(139, 92, 246, 0.32)');
+        ctx.lineWidth = isHighlighted ? 1.8 : 1.1;
+        ctx.stroke();
+      });
+
+      // Рисуем узлы
+      graph.nodes.forEach(n => {
+        const isActive = n.key === activeKey;
+        const isHovered = graph.hoverNode && graph.hoverNode.key === n.key;
+        const isDimmed = graph.hoverNode && !connectedToHover.has(n.key);
+        const radius = Math.min(11, 5 + n.degree * 1.1) + (isActive ? 2 : 0);
+
+        ctx.globalAlpha = isDimmed ? 0.22 : 1;
+
+        // Свечение активного узла
+        if (isActive || isHovered) {
+          ctx.beginPath();
+          ctx.arc(n.x, n.y, radius + 5, 0, Math.PI * 2);
+          ctx.fillStyle = 'rgba(168, 85, 247, 0.25)';
+          ctx.fill();
+        }
+
+        ctx.beginPath();
+        ctx.arc(n.x, n.y, radius, 0, Math.PI * 2);
+        ctx.fillStyle = isActive ? '#a855f7' : (n.exists ? '#7c3aed' : '#3f3f46');
+        ctx.fill();
+
+        if (!n.exists) {
+          ctx.setLineDash([2, 2]);
+          ctx.strokeStyle = '#9ca3af';
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          ctx.setLineDash([]);
+        }
+
+        // Подпись узла
+        ctx.font = `${isActive || isHovered ? '600 ' : ''}11px Inter, sans-serif`;
+        ctx.fillStyle = isActive || isHovered ? '#ffffff' : (n.exists ? '#d4d4d8' : '#71717a');
+        ctx.textAlign = 'center';
+        ctx.fillText(n.title, n.x, n.y + radius + 13);
+        ctx.globalAlpha = 1;
+      });
+
+      ctx.restore();
+    }
+
+    function getGraphCoords(canvas, clientX, clientY) {
+      const rect = canvas.getBoundingClientRect();
+      const x = (clientX - rect.left - rect.width / 2 - graph.camera.x) / graph.camera.zoom;
+      const y = (clientY - rect.top - rect.height / 2 - graph.camera.y) / graph.camera.zoom;
+      return { x, y };
+    }
+
+    function findNodeAt(x, y) {
+      for (let i = graph.nodes.length - 1; i >= 0; i--) {
+        const n = graph.nodes[i];
+        const dx = n.x - x;
+        const dy = n.y - y;
+        if (dx * dx + dy * dy <= 16 * 16) return n;
+      }
+      return null;
+    }
+
+    function attachCanvasEvents(canvas) {
+      canvas.addEventListener('mousedown', (e) => {
+        const pos = getGraphCoords(canvas, e.clientX, e.clientY);
+        const node = findNodeAt(pos.x, pos.y);
+        graph.dragMoved = false;
+        if (node) {
+          graph.dragNode = node;
+        } else {
+          graph.isPanning = true;
+          graph.panStart = { x: e.clientX - graph.camera.x, y: e.clientY - graph.camera.y };
+        }
+      });
+
+      canvas.addEventListener('mousemove', (e) => {
+        const pos = getGraphCoords(canvas, e.clientX, e.clientY);
+        if (graph.dragNode) {
+          graph.dragMoved = true;
+          graph.dragNode.x = pos.x;
+          graph.dragNode.y = pos.y;
+          graph.dragNode.vx = 0;
+          graph.dragNode.vy = 0;
+        } else if (graph.isPanning) {
+          graph.dragMoved = true;
+          graph.camera.x = e.clientX - graph.panStart.x;
+          graph.camera.y = e.clientY - graph.panStart.y;
+        } else {
+          graph.hoverNode = findNodeAt(pos.x, pos.y);
+          canvas.style.cursor = graph.hoverNode ? 'pointer' : 'grab';
+        }
+      });
+
+      window.addEventListener('mouseup', () => {
+        if (graph.dragNode && !graph.dragMoved) {
+          openOrCreateNoteByTitle(graph.dragNode.title);
+        }
+        graph.dragNode = null;
+        graph.isPanning = false;
+      });
+
+      canvas.addEventListener('wheel', (e) => {
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.1 : 0.9;
+        zoomGraph(factor);
+      }, { passive: false });
+    }
+
+    function zoomGraph(factor) {
+      graph.camera.zoom = Math.max(0.35, Math.min(3, graph.camera.zoom * factor));
+    }
+
+    function resetGraphView() {
+      graph.camera = { x: 0, y: 0, zoom: 1 };
+    }
+
+    function resizeCanvases() {
+      const dpr = window.devicePixelRatio || 1;
+      ['miniGraphCanvas', 'fullGraphCanvas'].forEach(id => {
+        const c = document.getElementById(id);
+        if (!c || c.offsetParent === null) return;
+        const rect = c.parentElement.getBoundingClientRect();
+        c.width = rect.width * dpr;
+        c.height = rect.height * dpr;
+      });
+    }
+
+    function animateGraph() {
+      stepPhysics();
+      drawGraphOnCanvas(document.getElementById('miniGraphCanvas'));
+      drawGraphOnCanvas(document.getElementById('fullGraphCanvas'));
+      requestAnimationFrame(animateGraph);
+    }
+
+    // =========================================================================
+    // 9. ОБРАБОТЧИКИ ВВОДА И ИНИЦИАЛИЗАЦИЯ
+    // =========================================================================
+    function handleContentChange() {
+      const note = getActiveNote();
+      if (!note) return;
+      note.content = document.getElementById('markdownEditor').value;
+      note.updatedAt = Date.now();
+      saveVault();
+      renderPreviewAndRightPanels();
+      renderSidebar();
+      syncGraphData();
+    }
+
+    document.getElementById('markdownEditor').addEventListener('input', handleContentChange);
+
+    // Поддержка Tab в редакторе
+    document.getElementById('markdownEditor').addEventListener('keydown', (e) => {
+      if (e.key === 'Tab') {
+        e.preventDefault();
+        const el = e.target;
+        const start = el.selectionStart;
+        el.setRangeText('  ', start, el.selectionEnd, 'end');
+        handleContentChange();
+      }
+    });
+
+    document.getElementById('noteTitleInput').addEventListener('input', (e) => {
+      const note = getActiveNote();
+      if (!note) return;
+      note.title = e.target.value;
+      note.updatedAt = Date.now();
+      saveVault();
+      renderSidebar();
+      renderPreviewAndRightPanels();
+      syncGraphData();
+    });
+
+    document.getElementById('searchInput').addEventListener('input', (e) => {
+      state.searchQuery = e.target.value;
+      document.getElementById('clearSearchBtn').classList.toggle('hidden', !state.searchQuery);
+      renderSidebar();
+    });
+
+    window.addEventListener('resize', resizeCanvases);
+
+    window.onload = function () {
+      loadVault();
+      attachCanvasEvents(document.getElementById('miniGraphCanvas'));
+      attachCanvasEvents(document.getElementById('fullGraphCanvas'));
+      setViewMode('split');
+      renderAll();
+      resizeCanvases();
+      animateGraph();
+    };
+  </script>
+</body>
+</html>
