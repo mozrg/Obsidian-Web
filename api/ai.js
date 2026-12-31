@@ -1,7 +1,7 @@
 import { getSessionFromRequest } from './_lib/auth.js';
 import { getVaultData } from './_lib/store.js';
 
-export const maxDuration = 120;
+export const maxDuration = 300;
 
 const GEMINI_INTERACTIONS_URL = 'https://generativelanguage.googleapis.com/v1/interactions';
 const OPENCODE_GO_CHAT_URL = 'https://opencode.ai/inference/go/openai/v1/chat/completions';
@@ -14,7 +14,7 @@ const GEMINI_TEXT_MODELS = new Set([
 ]);
 
 const OPENCODE_TEXT_MODELS = {
-  'deepseek-v4.1-flash': { upstreamModel: 'deepseek-v4.1-flash', reasoningEffort: 'low' },
+  'deepseek-v4.1-flash': { upstreamModel: 'deepseek-v4.1-flash', reasoningEffort: 'none' },
   'deepseek-v4.1-flash-deep': { upstreamModel: 'deepseek-v4.1-flash', reasoningEffort: 'high' }
 };
 
@@ -356,21 +356,28 @@ function handleOpenCodeStreamingChat(request, session, body, model, apiKey) {
         }
         messages.push({ role: 'user', content: params.prompt });
 
-        sendEvent({
-          type: 'status',
-          text:
-            params.contextScope === 'all' && contextNotesCount > 0
-              ? `DeepSeek анализирует базу (${contextNotesCount} зам.)...`
-              : 'Подключение к DeepSeek (OpenCode Go)...'
-        });
+        const streamStartTs = Date.now();
+        let lastWriteTs = streamStartTs;
+        let hasContentDelta = false;
+        let phaseLabel =
+          params.contextScope === 'all' && contextNotesCount > 0
+            ? `DeepSeek анализирует базу (${contextNotesCount} зам.)`
+            : 'DeepSeek готовит ответ';
 
-        let lastWriteTs = Date.now();
+        sendEvent({ type: 'status', text: `${phaseLabel}...` });
+
+        // Send real JSON status frames every 2s while thinking so proxies NEVER time out an idle stream
         heartbeat = setInterval(() => {
-          if (!closed && Date.now() - lastWriteTs >= 2400) {
+          if (closed) return;
+          if (!hasContentDelta && Date.now() - lastWriteTs >= 1900) {
+            const elapsedSec = Math.max(1, Math.round((Date.now() - streamStartTs) / 1000));
+            sendEvent({ type: 'status', text: `${phaseLabel}… ${elapsedSec} сек` });
+            lastWriteTs = Date.now();
+          } else if (hasContentDelta && Date.now() - lastWriteTs >= 2400) {
             enqueueRaw(': ping\n\n');
             lastWriteTs = Date.now();
           }
-        }, 1200);
+        }, 1000);
 
         const upstream = await fetch(OPENCODE_GO_CHAT_URL, {
           method: 'POST',
@@ -438,10 +445,13 @@ function handleOpenCodeStreamingChat(request, session, body, model, apiKey) {
           const delta = choice?.delta;
           if (delta?.reasoning_content && !sentThinkingStatus) {
             sentThinkingStatus = true;
-            sendEvent({ type: 'status', text: 'DeepSeek обдумывает ответ...' });
+            phaseLabel = 'DeepSeek размышляет';
+            const elapsedSec = Math.max(1, Math.round((Date.now() - streamStartTs) / 1000));
+            sendEvent({ type: 'status', text: `${phaseLabel}… ${elapsedSec} сек` });
             lastWriteTs = Date.now();
           }
           if (delta?.content) {
+            hasContentDelta = true;
             sendEvent({ type: 'delta', text: delta.content });
             lastWriteTs = Date.now();
           }
@@ -648,13 +658,15 @@ function handleGeminiStreamingChat(request, session, body, key) {
           inputText = composeFullInput(true);
         }
 
-        sendEvent({
-          type: 'status',
-          text:
-            params.contextScope === 'all' && contextNotesCount > 0
-              ? `Анализирую базу (${contextNotesCount} зам.)...`
-              : 'Подключение к Gemini...'
-        });
+        const streamStartTs = Date.now();
+        let lastWriteTs = streamStartTs;
+        let hasContentDelta = false;
+        let phaseLabel =
+          params.contextScope === 'all' && contextNotesCount > 0
+            ? `Анализирую базу (${contextNotesCount} зам.)`
+            : 'Подключение к Gemini';
+
+        sendEvent({ type: 'status', text: `${phaseLabel}...` });
 
         const payload = {
           model,
@@ -670,13 +682,18 @@ function handleGeminiStreamingChat(request, session, body, key) {
           payload.previous_interaction_id = prevId;
         }
 
-        let lastWriteTs = Date.now();
+        // Send real JSON status frames every 2s while waiting/thinking so proxies never drop idle streams
         heartbeat = setInterval(() => {
-          if (!closed && Date.now() - lastWriteTs >= 2400) {
+          if (closed) return;
+          if (!hasContentDelta && Date.now() - lastWriteTs >= 1900) {
+            const elapsedSec = Math.max(1, Math.round((Date.now() - streamStartTs) / 1000));
+            sendEvent({ type: 'status', text: `${phaseLabel}… ${elapsedSec} сек` });
+            lastWriteTs = Date.now();
+          } else if (hasContentDelta && Date.now() - lastWriteTs >= 2400) {
             enqueueRaw(': ping\n\n');
             lastWriteTs = Date.now();
           }
-        }, 1200);
+        }, 1000);
 
         const callUpstream = (reqPayload) =>
           fetch(GEMINI_INTERACTIONS_URL, {
@@ -745,17 +762,20 @@ function handleGeminiStreamingChat(request, session, body, key) {
           }
 
           if (ev.event_type === 'step.start' && ev.step?.type === 'thought') {
-            sendEvent({ type: 'status', text: 'Gemini обдумывает ответ...' });
+            phaseLabel = 'Gemini размышляет';
+            const elapsedSec = Math.max(1, Math.round((Date.now() - streamStartTs) / 1000));
+            sendEvent({ type: 'status', text: `${phaseLabel}… ${elapsedSec} сек` });
             lastWriteTs = Date.now();
           } else if (
             (ev.event_type === 'step.delta' || ev.event_type === 'content.delta') &&
             ev.delta
           ) {
             if (ev.delta.type === 'text' && ev.delta.text) {
+              hasContentDelta = true;
               sendEvent({ type: 'delta', text: ev.delta.text });
               lastWriteTs = Date.now();
             } else if (ev.delta.type === 'thought_summary' && ev.delta.content?.text) {
-              sendEvent({ type: 'status', text: 'Формирую ответ...' });
+              phaseLabel = 'Формирую ответ';
               lastWriteTs = Date.now();
             }
           } else if (ev.event_type === 'interaction.completed') {

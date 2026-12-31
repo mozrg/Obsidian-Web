@@ -4805,7 +4805,7 @@ async function sendAiChatMessage(overridePrompt = '') {
     if (!assistantMsg.text && !assistantMsg.error) {
       assistantMsg.error = receivedDone
         ? 'Пустой ответ от модели. Нажмите «Повторить» или переключите модель.'
-        : 'Сервер Vercel не дождался ответа от тяжёлой модели (лимит времени). Выберите быструю «3.5 Flash-Lite» вверху или нажмите «Повторить».';
+        : 'Соединение прервалось до завершения ответа (лимит времени сервера). Попробуйте «DeepSeek V4.1 Flash» / «3.5 Flash-Lite» или нажмите «Повторить».';
     }
   } catch (err) {
     if (err.name === 'AbortError') {

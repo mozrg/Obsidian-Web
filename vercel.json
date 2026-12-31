@@ -5,7 +5,7 @@
   "cleanUrls": true,
   "functions": {
     "api/ai.js": {
-      "maxDuration": 120
+      "maxDuration": 300
     }
   },
   "headers": [
