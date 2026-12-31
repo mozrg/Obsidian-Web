@@ -51,6 +51,12 @@ export const api = {
       body: JSON.stringify({ action: 'hydrate', notes, version, resetEpoch })
     });
   },
+  reorganizeVault({ updates, noteId, noteTitle, detail }) {
+    return requestJson('/api/vault', {
+      method: 'POST',
+      body: JSON.stringify({ action: 'reorganize', updates, noteId, noteTitle, detail })
+    });
+  },
   createNote({ title, folder, content }) {
     return requestJson('/api/notes', {
       method: 'POST',

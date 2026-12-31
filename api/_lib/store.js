@@ -984,6 +984,126 @@ export async function removePresence(uid) {
   saveLocalStore(store);
 }
 
+export async function reorganizeVaultInStore(session, { updates = [], noteId = null, noteTitle = '', detail = '' }) {
+  if (!Array.isArray(updates) || updates.length === 0) {
+    throw Object.assign(new Error('Нет изменений для перемещения'), { status: 400 });
+  }
+
+  const updateMap = new Map();
+  for (const item of updates) {
+    if (!item || typeof item.id !== 'string' || !item.id) continue;
+    updateMap.set(item.id, item);
+  }
+
+  const now = Date.now();
+  const sanitizeFolder = (raw) =>
+    typeof raw === 'string'
+      ? raw.trim().replace(/\\/g, '/').replace(/^\/+|\/+$/g, '').replace(/\/{2,}/g, '/').slice(0, 140)
+      : null;
+
+  let notes;
+  let version;
+  let resetEpoch;
+  let changedNotes = [];
+
+  if (getRedisConfig()) {
+    await ensureRedisSeeded();
+    const [curVer, curEpoch, rawHash] = await redisPipeline([
+      ['GET', REDIS_VERSION_KEY],
+      ['GET', REDIS_EPOCH_KEY],
+      ['HGETALL', REDIS_NOTES_HASH]
+    ]);
+    const liveNotes = parseRedisHash(rawHash);
+    const hsetArgs = ['HSET', REDIS_NOTES_HASH];
+
+    notes = liveNotes.map((n) => {
+      const patch = updateMap.get(n.id);
+      if (!patch) return n;
+      const nextFolder = patch.folder !== undefined ? sanitizeFolder(patch.folder) : n.folder || '';
+      const nextOrder = Number.isFinite(Number(patch.order)) ? Number(patch.order) : n.order;
+      const folderChanged = nextFolder !== (n.folder || '');
+      const orderChanged = nextOrder !== n.order;
+      if (!folderChanged && !orderChanged) return n;
+
+      // IMPORTANT: Preserve live content & title 100% untouched so concurrent teammates never lose edits!
+      const updated = {
+        ...n,
+        folder: nextFolder,
+        order: nextOrder,
+        updatedAt: folderChanged ? now : n.updatedAt,
+        updatedBy: folderChanged ? session.name : n.updatedBy,
+        updatedByColor: folderChanged ? session.color : n.updatedByColor,
+        revision: (n.revision || 1) + 1
+      };
+      changedNotes.push(updated);
+      hsetArgs.push(updated.id, JSON.stringify(updated));
+      return updated;
+    });
+
+    if (changedNotes.length > 0) {
+      const [, newVer, epoch] = await redisPipeline([
+        hsetArgs,
+        ['INCR', REDIS_VERSION_KEY],
+        ['GET', REDIS_EPOCH_KEY]
+      ]);
+      version = Number(newVer);
+      resetEpoch = Number(epoch || curEpoch || 1);
+    } else {
+      version = Number(curVer || 1);
+      resetEpoch = Number(curEpoch || 1);
+    }
+    notes = sortNotesList(notes);
+  } else {
+    const store = loadLocalStore();
+    store.notes = store.notes.map((n) => {
+      const patch = updateMap.get(n.id);
+      if (!patch) return n;
+      const nextFolder = patch.folder !== undefined ? sanitizeFolder(patch.folder) : n.folder || '';
+      const nextOrder = Number.isFinite(Number(patch.order)) ? Number(patch.order) : n.order;
+      const folderChanged = nextFolder !== (n.folder || '');
+      const orderChanged = nextOrder !== n.order;
+      if (!folderChanged && !orderChanged) return n;
+
+      const updated = {
+        ...n,
+        folder: nextFolder,
+        order: nextOrder,
+        updatedAt: folderChanged ? now : n.updatedAt,
+        updatedBy: folderChanged ? session.name : n.updatedBy,
+        updatedByColor: folderChanged ? session.color : n.updatedByColor,
+        revision: (n.revision || 1) + 1
+      };
+      changedNotes.push(updated);
+      return updated;
+    });
+
+    if (changedNotes.length > 0) {
+      store.version = (store.version || 1) + 1;
+      saveLocalStore(store);
+    }
+    version = store.version || 1;
+    resetEpoch = store.resetEpoch || 1;
+    notes = sortNotesList(store.notes);
+  }
+
+  let activity;
+  if (changedNotes.length > 0) {
+    activity = await recordActivity(session, 'moved', {
+      noteId: noteId || changedNotes[0]?.id || null,
+      noteTitle: noteTitle || changedNotes[0]?.title || '',
+      detail: String(detail || '').slice(0, 140)
+    });
+  } else {
+    activity = await getActivityList();
+  }
+
+  return {
+    vault: { version, resetEpoch, notes },
+    activity,
+    updatedCount: changedNotes.length
+  };
+}
+
 export async function getOnlineUsers() {
   const now = Date.now();
   if (getRedisConfig()) {

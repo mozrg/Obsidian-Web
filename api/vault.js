@@ -6,6 +6,7 @@ import {
   getVaultData,
   hydrateEphemeralStore,
   importVaultNotes,
+  reorganizeVaultInStore,
   resetVaultToSeed
 } from './_lib/store.js';
 
@@ -52,6 +53,23 @@ export default async function handler(req, res) {
           resetEpoch: vault.resetEpoch,
           notes: vault.notes,
           activity,
+          storageMode: getStorageMode()
+        });
+      }
+
+      if (body.action === 'reorganize' && Array.isArray(body.updates)) {
+        const { vault, activity, updatedCount } = await reorganizeVaultInStore(session, {
+          updates: body.updates,
+          noteId: body.noteId || null,
+          noteTitle: body.noteTitle || '',
+          detail: body.detail || ''
+        });
+        return sendJson(res, 200, {
+          version: vault.version,
+          resetEpoch: vault.resetEpoch,
+          notes: vault.notes,
+          activity,
+          updatedCount,
           storageMode: getStorageMode()
         });
       }

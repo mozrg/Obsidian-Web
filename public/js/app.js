@@ -1957,26 +1957,64 @@ function getFilteredNotes() {
 }
 
 function buildFolderTreeData(notes) {
-  const root = { name: '', path: '', folders: new Map(), notes: [] };
-  for (const note of notes) {
+  const root = { name: '', path: '', folders: new Map(), notes: [], minOrder: Infinity, totalCount: 0 };
+  const sortedNotes = [...notes].sort((a, b) => {
+    const ao = Number.isFinite(a.order) ? a.order : 999999;
+    const bo = Number.isFinite(b.order) ? b.order : 999999;
+    if (ao !== bo) return ao - bo;
+    return (a.title || '').localeCompare(b.title || '', 'ru');
+  });
+
+  for (const note of sortedNotes) {
+    const ord = Number.isFinite(note.order) ? note.order : 999999;
     const folderPath = (note.folder || '').trim();
     if (!folderPath) {
       root.notes.push(note);
+      if (ord < root.minOrder) root.minOrder = ord;
+      root.totalCount++;
       continue;
     }
     const segments = folderPath.split('/').filter(Boolean);
     let cursor = root;
+    cursor.totalCount++;
+    if (ord < cursor.minOrder) cursor.minOrder = ord;
     let curPath = '';
     for (const seg of segments) {
       curPath = curPath ? `${curPath}/${seg}` : seg;
       if (!cursor.folders.has(seg)) {
-        cursor.folders.set(seg, { name: seg, path: curPath, folders: new Map(), notes: [] });
+        cursor.folders.set(seg, {
+          name: seg,
+          path: curPath,
+          folders: new Map(),
+          notes: [],
+          minOrder: Infinity,
+          totalCount: 0
+        });
       }
       cursor = cursor.folders.get(seg);
+      cursor.totalCount++;
+      if (ord < cursor.minOrder) cursor.minOrder = ord;
     }
     cursor.notes.push(note);
   }
   return root;
+}
+
+function getSortedFolders(node) {
+  return Array.from(node.folders.values()).sort((a, b) => {
+    const ao = Number.isFinite(a.minOrder) ? a.minOrder : 999999;
+    const bo = Number.isFinite(b.minOrder) ? b.minOrder : 999999;
+    if (ao !== bo) return ao - bo;
+    return a.name.localeCompare(b.name, 'ru');
+  });
+}
+
+function flattenTreeNotesInVisualOrder(node) {
+  const out = [...node.notes];
+  for (const folder of getSortedFolders(node)) {
+    out.push(...flattenTreeNotesInVisualOrder(folder));
+  }
+  return out;
 }
 
 function renderFolderTree() {
@@ -2007,7 +2045,7 @@ function renderFolderTree() {
       .join('');
 
     return `
-      <div class="tree-note-row ${active ? 'active' : ''}" data-note-id="${escapeHtml(note.id)}" role="button" tabindex="0">
+      <div class="tree-note-row ${active ? 'active' : ''}" data-note-id="${escapeHtml(note.id)}" role="button" tabindex="0" title="Клик — открыть • Зажать и тянуть — переместить">
         <div class="tree-note-main">
           <svg class="tree-note-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
@@ -2026,16 +2064,20 @@ function renderFolderTree() {
   const renderNode = (node) => {
     let out = '';
     for (const note of node.notes) out += renderNoteRow(note);
-    const folders = Array.from(node.folders.values()).sort((a, b) => a.name.localeCompare(b.name, 'ru'));
+    const folders = getSortedFolders(node);
     for (const folder of folders) {
       const isOpen = !state.collapsedFolders.has(folder.path) || Boolean(state.searchQuery.trim());
       out += `
-        <div class="tree-folder">
-          <button type="button" class="tree-folder-btn ${isOpen ? 'open' : ''}" data-folder-path="${escapeHtml(folder.path)}">
+        <div class="tree-folder" data-folder-wrap="${escapeHtml(folder.path)}">
+          <button type="button" class="tree-folder-btn ${isOpen ? 'open' : ''}" data-folder-path="${escapeHtml(folder.path)}" title="Клик — свернуть/развернуть • Зажать и тянуть — переместить папку">
             <svg class="tree-chevron" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4">
               <polyline points="9 18 15 12 9 6"></polyline>
             </svg>
-            <span>${escapeHtml(folder.name)}</span>
+            <svg class="tree-folder-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path>
+            </svg>
+            <span class="tree-folder-name">${escapeHtml(folder.name)}</span>
+            <span class="tree-folder-count">${folder.totalCount}</span>
           </button>
           <div class="tree-children ${isOpen ? '' : 'hidden'}">${renderNode(folder)}</div>
         </div>
@@ -2044,7 +2086,14 @@ function renderFolderTree() {
     return out;
   };
 
-  el.folderTree.innerHTML = renderNode(tree);
+  const rootDropHtml = `
+    <div id="treeRootDropZone" class="tree-root-dropzone hidden">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="17 11 12 6 7 11"></polyline><line x1="12" y1="6" x2="12" y2="18"></line></svg>
+      <span>Вынести в корень хранилища</span>
+    </div>
+  `;
+
+  el.folderTree.innerHTML = rootDropHtml + renderNode(tree);
 }
 
 function renderTags() {
@@ -2101,6 +2150,8 @@ function actionToRussian(action) {
       return 'редактирует';
     case 'renamed':
       return 'переименовал';
+    case 'moved':
+      return 'переместил';
     case 'toggled_task':
       return 'отметил задачу в';
     case 'deleted':
@@ -2729,7 +2780,14 @@ el.collapseFoldersBtn.addEventListener('click', () => {
 });
 
 // Delegated clicks inside Folder Tree
+let suppressTreeClickUntil = 0;
+
 el.folderTree.addEventListener('click', (e) => {
+  if (Date.now() < suppressTreeClickUntil) {
+    e.preventDefault();
+    e.stopPropagation();
+    return;
+  }
   const delBtn = e.target.closest('[data-delete-id]');
   if (delBtn) {
     e.stopPropagation();
@@ -2746,6 +2804,530 @@ el.folderTree.addEventListener('click', (e) => {
   }
   const noteRow = e.target.closest('[data-note-id]');
   if (noteRow) selectNote(noteRow.dataset.noteId);
+});
+
+// ============================================================================
+// Folder & Note Drag-and-Drop in Explorer Sidebar (Move, Nest, Unnest, Reorder)
+// ============================================================================
+const treeDrag = {
+  pending: false,
+  active: false,
+  kind: null, // 'folder' | 'note'
+  srcPath: '', // folder path when kind === 'folder'
+  srcNoteId: '', // note id when kind === 'note'
+  label: '',
+  startX: 0,
+  startY: 0,
+  ghostEl: null,
+  dropTarget: null, // { mode: 'root'|'folder-before'|'folder-after'|'folder-inside'|'note-before'|'note-after', path?, noteId?, el?, hint }
+  hoverExpandTimer: null,
+  hoverExpandPath: ''
+};
+
+function getParentFolderPath(folderPath) {
+  const parts = String(folderPath || '').split('/').filter(Boolean);
+  parts.pop();
+  return parts.join('/');
+}
+
+function getLeafFolderName(folderPath) {
+  const parts = String(folderPath || '').split('/').filter(Boolean);
+  return parts[parts.length - 1] || '';
+}
+
+function isSameOrDescendantFolder(candidatePath, ancestorPath) {
+  if (!ancestorPath) return false;
+  return candidatePath === ancestorPath || candidatePath.startsWith(`${ancestorPath}/`);
+}
+
+function clearTreeDropIndicators() {
+  el.folderTree
+    .querySelectorAll('.tree-drop-before, .tree-drop-after, .tree-drop-inside, .drop-over')
+    .forEach((n) => n.classList.remove('tree-drop-before', 'tree-drop-after', 'tree-drop-inside', 'drop-over'));
+}
+
+function clearTreeHoverExpand() {
+  if (treeDrag.hoverExpandTimer) {
+    clearTimeout(treeDrag.hoverExpandTimer);
+    treeDrag.hoverExpandTimer = null;
+  }
+  treeDrag.hoverExpandPath = '';
+}
+
+function createTreeGhost(kind, label) {
+  const ghost = document.createElement('div');
+  ghost.className = 'tree-drag-ghost';
+  const iconSvg =
+    kind === 'folder'
+      ? '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"></path></svg>'
+      : '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>';
+  ghost.innerHTML = `
+    <div class="tree-drag-ghost-head">${iconSvg}<span>${escapeHtml(label)}</span></div>
+    <div class="tree-drag-ghost-hint">Перетащите на папку или между пунктами</div>
+  `;
+  document.body.appendChild(ghost);
+  return ghost;
+}
+
+function updateTreeGhostPosition(x, y, hintText = '', isInside = false) {
+  if (!treeDrag.ghostEl) return;
+  treeDrag.ghostEl.style.left = `${Math.min(window.innerWidth - 290, x + 14)}px`;
+  treeDrag.ghostEl.style.top = `${Math.min(window.innerHeight - 64, y + 14)}px`;
+  const hintEl = treeDrag.ghostEl.querySelector('.tree-drag-ghost-hint');
+  if (hintEl) {
+    hintEl.textContent = hintText || 'Перетащите на папку или между пунктами';
+    hintEl.classList.toggle('inside', Boolean(isInside));
+  }
+}
+
+function hitTestTreeTarget(clientX, clientY) {
+  const rootZone = document.getElementById('treeRootDropZone');
+  if (rootZone && !rootZone.classList.contains('hidden')) {
+    const r = rootZone.getBoundingClientRect();
+    if (clientX >= r.left && clientX <= r.right && clientY >= r.top && clientY <= r.bottom) {
+      return {
+        mode: 'root',
+        el: rootZone,
+        hint: 'Вынести в корень хранилища',
+        isInside: true
+      };
+    }
+  }
+
+  const elem = document.elementFromPoint(clientX, clientY);
+  if (!elem || !el.folderTree.contains(elem)) return null;
+
+  const folderBtn = elem.closest('.tree-folder-btn[data-folder-path]');
+  if (folderBtn) {
+    const targetPath = folderBtn.dataset.folderPath;
+    const targetName = getLeafFolderName(targetPath);
+
+    if (treeDrag.kind === 'folder') {
+      if (isSameOrDescendantFolder(targetPath, treeDrag.srcPath)) return null;
+      const rect = folderBtn.getBoundingClientRect();
+      const ratio = (clientY - rect.top) / Math.max(1, rect.height);
+      if (ratio < 0.25) {
+        return {
+          mode: 'folder-before',
+          path: targetPath,
+          el: folderBtn,
+          hint: `Поставить выше «${targetName}»`,
+          isInside: false
+        };
+      }
+      if (ratio > 0.75) {
+        return {
+          mode: 'folder-after',
+          path: targetPath,
+          el: folderBtn,
+          hint: `Поставить ниже «${targetName}»`,
+          isInside: false
+        };
+      }
+      return {
+        mode: 'folder-inside',
+        path: targetPath,
+        el: folderBtn,
+        hint: `Вложить в папку «${targetName}»`,
+        isInside: true
+      };
+    }
+
+    // Dragging a note onto a folder -> move note inside that folder
+    return {
+      mode: 'folder-inside',
+      path: targetPath,
+      el: folderBtn,
+      hint: `Перенести в папку «${targetName}»`,
+      isInside: true
+    };
+  }
+
+  const noteRow = elem.closest('.tree-note-row[data-note-id]');
+  if (noteRow) {
+    const targetNoteId = noteRow.dataset.noteId;
+    const targetNote = state.notes.find((n) => n.id === targetNoteId);
+    if (!targetNote) return null;
+    const rect = noteRow.getBoundingClientRect();
+    const isBefore = (clientY - rect.top) < rect.height * 0.5;
+
+    if (treeDrag.kind === 'note') {
+      if (targetNoteId === treeDrag.srcNoteId) return null;
+      return {
+        mode: isBefore ? 'note-before' : 'note-after',
+        noteId: targetNoteId,
+        el: noteRow,
+        hint: `${isBefore ? 'Поставить выше' : 'Поставить ниже'} «${targetNote.title}»`,
+        isInside: false
+      };
+    }
+
+    // Dragging a folder onto a note row -> place folder into that note's folder!
+    const targetFolder = (targetNote.folder || '').trim();
+    if (isSameOrDescendantFolder(targetFolder, treeDrag.srcPath)) return null;
+    return {
+      mode: isBefore ? 'note-before' : 'note-after',
+      noteId: targetNoteId,
+      path: targetFolder,
+      el: noteRow,
+      hint: targetFolder
+        ? `Перенести в «${getLeafFolderName(targetFolder)}»`
+        : 'Вынести в корень хранилища',
+      isInside: false
+    };
+  }
+
+  return null;
+}
+
+async function applyTreeMove(drop) {
+  if (!drop) return;
+
+  const fullTree = buildFolderTreeData(state.notes);
+  const visualOrder = flattenTreeNotesInVisualOrder(fullTree);
+  const updates = [];
+  let detail = '';
+  let logNoteId = null;
+  let logNoteTitle = '';
+
+  if (treeDrag.kind === 'folder') {
+    const srcPath = treeDrag.srcPath;
+    const leaf = getLeafFolderName(srcPath);
+    const movingNotes = visualOrder.filter((n) => isSameOrDescendantFolder(n.folder || '', srcPath));
+    if (movingNotes.length === 0) return;
+
+    let destParent = '';
+    if (drop.mode === 'root') {
+      destParent = '';
+    } else if (drop.mode === 'folder-inside') {
+      destParent = drop.path;
+    } else if (drop.mode === 'folder-before' || drop.mode === 'folder-after') {
+      destParent = getParentFolderPath(drop.path);
+    } else if (drop.mode === 'note-before' || drop.mode === 'note-after') {
+      destParent = drop.path || '';
+    }
+
+    if (isSameOrDescendantFolder(destParent, srcPath)) {
+      showToast('Нельзя вложить папку саму в себя');
+      return;
+    }
+
+    const newBasePath = destParent ? `${destParent}/${leaf}` : leaf;
+    const movingSet = new Set(movingNotes.map((n) => n.id));
+    const remaining = visualOrder.filter((n) => !movingSet.has(n.id));
+
+    // Compute exact insertion index in visual list
+    let insertIdx = remaining.length;
+    if (drop.mode === 'root') {
+      insertIdx = 0;
+    } else if (drop.mode === 'folder-before') {
+      const idx = remaining.findIndex((n) => isSameOrDescendantFolder(n.folder || '', drop.path));
+      insertIdx = idx === -1 ? 0 : idx;
+    } else if (drop.mode === 'folder-after') {
+      let lastIdx = -1;
+      remaining.forEach((n, i) => {
+        if (isSameOrDescendantFolder(n.folder || '', drop.path)) lastIdx = i;
+      });
+      insertIdx = lastIdx === -1 ? remaining.length : lastIdx + 1;
+    } else if (drop.mode === 'folder-inside') {
+      let lastIdx = -1;
+      remaining.forEach((n, i) => {
+        if (isSameOrDescendantFolder(n.folder || '', drop.path)) lastIdx = i;
+      });
+      insertIdx = lastIdx === -1 ? remaining.length : lastIdx + 1;
+    } else if (drop.mode === 'note-before' || drop.mode === 'note-after') {
+      const idx = remaining.findIndex((n) => n.id === drop.noteId);
+      insertIdx = idx === -1 ? remaining.length : drop.mode === 'note-before' ? idx : idx + 1;
+    }
+
+    // Remap folders for all notes inside srcPath (including nested subfolders)
+    const folderRemap = new Map();
+    for (const n of movingNotes) {
+      const oldF = (n.folder || '').trim();
+      const nextF =
+        oldF === srcPath ? newBasePath : `${newBasePath}${oldF.slice(srcPath.length)}`;
+      folderRemap.set(n.id, nextF);
+    }
+
+    const finalSequence = [
+      ...remaining.slice(0, insertIdx),
+      ...movingNotes,
+      ...remaining.slice(insertIdx)
+    ];
+
+    finalSequence.forEach((n, idx) => {
+      const nextFolder = folderRemap.has(n.id) ? folderRemap.get(n.id) : (n.folder || '').trim();
+      const nextOrder = idx;
+      if (nextFolder !== (n.folder || '').trim() || nextOrder !== n.order) {
+        updates.push({ id: n.id, folder: nextFolder, order: nextOrder });
+      }
+    });
+
+    if (updates.length === 0) return;
+
+    // Remap collapsedFolders state if needed & expand destination folder so moved folder stays visible
+    const nextCollapsed = new Set();
+    for (const cp of state.collapsedFolders) {
+      if (cp === srcPath) nextCollapsed.add(newBasePath);
+      else if (cp.startsWith(`${srcPath}/`)) nextCollapsed.add(`${newBasePath}${cp.slice(srcPath.length)}`);
+      else nextCollapsed.add(cp);
+    }
+    if (destParent) nextCollapsed.delete(destParent);
+    state.collapsedFolders = nextCollapsed;
+
+    logNoteId = movingNotes[0].id;
+    logNoteTitle = leaf;
+    detail =
+      newBasePath !== srcPath
+        ? `папка «${srcPath}» → «${newBasePath}» (${movingNotes.length} зам.)`
+        : `изменён порядок папки «${leaf}»`;
+  } else if (treeDrag.kind === 'note') {
+    const srcNote = state.notes.find((n) => n.id === treeDrag.srcNoteId);
+    if (!srcNote) return;
+
+    let destFolder = (srcNote.folder || '').trim();
+    const remaining = visualOrder.filter((n) => n.id !== srcNote.id);
+    let insertIdx = remaining.length;
+
+    if (drop.mode === 'root') {
+      destFolder = '';
+      insertIdx = 0;
+    } else if (drop.mode === 'folder-inside') {
+      destFolder = drop.path;
+      let lastIdx = -1;
+      remaining.forEach((n, i) => {
+        if ((n.folder || '').trim() === destFolder) lastIdx = i;
+      });
+      if (lastIdx === -1) {
+        remaining.forEach((n, i) => {
+          if (isSameOrDescendantFolder(n.folder || '', destFolder)) lastIdx = i;
+        });
+      }
+      insertIdx = lastIdx === -1 ? remaining.length : lastIdx + 1;
+      state.collapsedFolders.delete(destFolder);
+    } else if (drop.mode === 'note-before' || drop.mode === 'note-after') {
+      const targetNote = state.notes.find((n) => n.id === drop.noteId);
+      if (!targetNote) return;
+      destFolder = (targetNote.folder || '').trim();
+      const idx = remaining.findIndex((n) => n.id === drop.noteId);
+      insertIdx = idx === -1 ? remaining.length : drop.mode === 'note-before' ? idx : idx + 1;
+    }
+
+    const finalSequence = [
+      ...remaining.slice(0, insertIdx),
+      srcNote,
+      ...remaining.slice(insertIdx)
+    ];
+
+    finalSequence.forEach((n, idx) => {
+      const nextFolder = n.id === srcNote.id ? destFolder : (n.folder || '').trim();
+      const nextOrder = idx;
+      if (nextFolder !== (n.folder || '').trim() || nextOrder !== n.order) {
+        updates.push({ id: n.id, folder: nextFolder, order: nextOrder });
+      }
+    });
+
+    if (updates.length === 0) return;
+
+    logNoteId = srcNote.id;
+    logNoteTitle = srcNote.title;
+    detail =
+      destFolder !== (srcNote.folder || '').trim()
+        ? destFolder
+          ? `в папку «${destFolder}»`
+          : 'в корень хранилища'
+        : 'изменён порядок в списке';
+  }
+
+  // Optimistic local update for instant 0ms response
+  const patchMap = new Map(updates.map((u) => [u.id, u]));
+  state.notes = state.notes.map((n) => {
+    const p = patchMap.get(n.id);
+    if (!p) return n;
+    return { ...n, folder: p.folder, order: p.order };
+  });
+  state.lastMutationSeq = ++state.opSeq;
+  persistLocalCache();
+
+  const activeNote = getActiveNote();
+  if (activeNote && el.noteFolderInput) {
+    el.noteFolderInput.value = activeNote.folder || '';
+  }
+  renderFolderTree();
+  graph?.update(state.notes, state.activeNoteId, state.onlineUsers);
+
+  try {
+    const res = await api.reorganizeVault({
+      updates,
+      noteId: logNoteId,
+      noteTitle: logNoteTitle,
+      detail
+    });
+    if (res.version) state.version = Number(res.version);
+    if (res.notes) {
+      // Preserve unsaved local text if user is currently editing a note
+      const editingId = state.dirtyNoteId;
+      const localActiveContent =
+        editingId ? state.notes.find((n) => n.id === editingId)?.content : null;
+      state.notes = res.notes.map((rn) =>
+        editingId && rn.id === editingId && typeof localActiveContent === 'string'
+          ? { ...rn, content: localActiveContent }
+          : rn
+      );
+    }
+    if (res.activity) state.activity = res.activity;
+    persistLocalCache();
+    renderFolderTree();
+    renderPresenceAndActivity();
+    graph?.update(state.notes, state.activeNoteId, state.onlineUsers);
+    broadcastChannel?.postMessage({ type: 'PING_SYNC' });
+    showToast(detail ? `Перемещено: ${detail}` : 'Перемещено');
+  } catch (err) {
+    showToast(err.message || 'Не удалось переместить');
+    runSyncNow();
+  }
+}
+
+function stopTreeDrag(commit) {
+  const drop = commit ? treeDrag.dropTarget : null;
+  clearTreeDropIndicators();
+  clearTreeHoverExpand();
+
+  if (treeDrag.ghostEl) {
+    treeDrag.ghostEl.remove();
+    treeDrag.ghostEl = null;
+  }
+
+  el.folderTree.querySelectorAll('.tree-dragging').forEach((n) => n.classList.remove('tree-dragging'));
+  const rootZone = document.getElementById('treeRootDropZone');
+  if (rootZone) rootZone.classList.add('hidden');
+
+  const wasActive = treeDrag.active;
+  const savedDrag = { ...treeDrag };
+  treeDrag.pending = false;
+  treeDrag.active = false;
+  treeDrag.dropTarget = null;
+
+  window.removeEventListener('mousemove', onTreeDragMove);
+  window.removeEventListener('mouseup', onTreeDragEnd);
+
+  if (wasActive) {
+    suppressTreeClickUntil = Date.now() + 260;
+    if (commit && drop) {
+      // Restore kind/src fields temporarily for applyTreeMove
+      treeDrag.kind = savedDrag.kind;
+      treeDrag.srcPath = savedDrag.srcPath;
+      treeDrag.srcNoteId = savedDrag.srcNoteId;
+      applyTreeMove(drop);
+    }
+  }
+}
+
+function onTreeDragMove(e) {
+  if (!treeDrag.pending && !treeDrag.active) return;
+
+  if (!treeDrag.active) {
+    const dist = Math.hypot(e.clientX - treeDrag.startX, e.clientY - treeDrag.startY);
+    if (dist < 6) return;
+    treeDrag.active = true;
+    treeDrag.pending = false;
+    treeDrag.ghostEl = createTreeGhost(treeDrag.kind, treeDrag.label);
+
+    const rootZone = document.getElementById('treeRootDropZone');
+    if (rootZone) rootZone.classList.remove('hidden');
+
+    if (treeDrag.kind === 'folder') {
+      const wrap = el.folderTree.querySelector(
+        `.tree-folder[data-folder-wrap="${CSS.escape(treeDrag.srcPath)}"]`
+      );
+      wrap?.classList.add('tree-dragging');
+    } else if (treeDrag.kind === 'note') {
+      const row = el.folderTree.querySelector(
+        `.tree-note-row[data-note-id="${CSS.escape(treeDrag.srcNoteId)}"]`
+      );
+      row?.classList.add('tree-dragging');
+    }
+  }
+
+  // Smooth edge auto-scroll inside left sidebar
+  const scrollBox = el.folderTree.closest('.sidebar-scroll');
+  if (scrollBox) {
+    const sr = scrollBox.getBoundingClientRect();
+    if (e.clientY < sr.top + 36) scrollBox.scrollTop -= 10;
+    else if (e.clientY > sr.bottom - 36) scrollBox.scrollTop += 10;
+  }
+
+  clearTreeDropIndicators();
+  const target = hitTestTreeTarget(e.clientX, e.clientY);
+  treeDrag.dropTarget = target;
+
+  if (target?.el) {
+    if (target.mode === 'root') target.el.classList.add('drop-over');
+    else if (target.mode === 'folder-inside') target.el.classList.add('tree-drop-inside');
+    else if (target.mode === 'folder-before' || target.mode === 'note-before') {
+      target.el.classList.add('tree-drop-before');
+    } else if (target.mode === 'folder-after' || target.mode === 'note-after') {
+      target.el.classList.add('tree-drop-after');
+    }
+  }
+
+  // Auto-expand collapsed folder after hovering over it for 480ms
+  if (target?.mode === 'folder-inside' && target.path && state.collapsedFolders.has(target.path)) {
+    if (treeDrag.hoverExpandPath !== target.path) {
+      clearTreeHoverExpand();
+      treeDrag.hoverExpandPath = target.path;
+      treeDrag.hoverExpandTimer = setTimeout(() => {
+        state.collapsedFolders.delete(target.path);
+        renderFolderTree();
+        const rz = document.getElementById('treeRootDropZone');
+        if (rz && treeDrag.active) rz.classList.remove('hidden');
+      }, 480);
+    }
+  } else {
+    clearTreeHoverExpand();
+  }
+
+  updateTreeGhostPosition(e.clientX, e.clientY, target?.hint || '', target?.isInside);
+}
+
+function onTreeDragEnd() {
+  stopTreeDrag(true);
+}
+
+el.folderTree.addEventListener('mousedown', (e) => {
+  if (e.button !== 0) return;
+  if (e.target.closest('[data-delete-id]')) return;
+
+  const folderBtn = e.target.closest('.tree-folder-btn[data-folder-path]');
+  if (folderBtn) {
+    treeDrag.pending = true;
+    treeDrag.active = false;
+    treeDrag.kind = 'folder';
+    treeDrag.srcPath = folderBtn.dataset.folderPath;
+    treeDrag.srcNoteId = '';
+    treeDrag.label = getLeafFolderName(treeDrag.srcPath);
+    treeDrag.startX = e.clientX;
+    treeDrag.startY = e.clientY;
+    window.addEventListener('mousemove', onTreeDragMove);
+    window.addEventListener('mouseup', onTreeDragEnd);
+    return;
+  }
+
+  const noteRow = e.target.closest('.tree-note-row[data-note-id]');
+  if (noteRow) {
+    const n = state.notes.find((x) => x.id === noteRow.dataset.noteId);
+    if (!n) return;
+    treeDrag.pending = true;
+    treeDrag.active = false;
+    treeDrag.kind = 'note';
+    treeDrag.srcNoteId = n.id;
+    treeDrag.srcPath = '';
+    treeDrag.label = n.title || 'Без названия';
+    treeDrag.startX = e.clientX;
+    treeDrag.startY = e.clientY;
+    window.addEventListener('mousemove', onTreeDragMove);
+    window.addEventListener('mouseup', onTreeDragEnd);
+  }
 });
 
 el.tagsList.addEventListener('click', (e) => {
@@ -3108,6 +3690,10 @@ window.addEventListener('keydown', (e) => {
 
   // Escape cancels drag, closes dropdowns/modals, or clears diff inspector
   if (e.key === 'Escape') {
+    if (treeDrag.pending || treeDrag.active) {
+      stopTreeDrag(false);
+      return;
+    }
     if (drag.pending || drag.active) {
       stopDrag(false);
       return;
