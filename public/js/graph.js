@@ -109,6 +109,7 @@ export class KnowledgeGraph {
     if (node.folder.includes('Systems')) return '#8b5cf6';
     if (node.folder.includes('References')) return '#38bdf8';
     if (node.folder.includes('Scripts')) return '#10b981';
+    if (node.folder.includes('Промпты')) return '#ec4899';
     return '#a78bfa';
   }
 

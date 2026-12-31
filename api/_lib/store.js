@@ -10,6 +10,7 @@ const REDIS_NOTES_HASH = 'spirebound:notes:v3';
 const REDIS_VERSION_KEY = 'spirebound:version:v3';
 const REDIS_EPOCH_KEY = 'spirebound:epoch:v3';
 const REDIS_SEEDED_KEY = 'spirebound:seeded:v3';
+const REDIS_PROMPTS_MIGRATION_KEY = 'spirebound:migration:prompts_folder_v1';
 const REDIS_PRESENCE_KEY = 'spirebound:presence:v3';
 const REDIS_ACTIVITY_KEY = 'spirebound:activity:v3';
 
@@ -170,21 +171,68 @@ async function redisPipeline(commands) {
   });
 }
 
-async function ensureRedisSeeded() {
-  const seeded = await redisCommand(['GET', REDIS_SEEDED_KEY]);
-  if (seeded) return;
+function getAdditivePromptNotes() {
+  return buildSeedNotes().filter((n) => n.folder === 'Промпты');
+}
 
-  const seedNotes = buildSeedNotes();
-  const hsetArgs = ['HSET', REDIS_NOTES_HASH];
-  for (const note of seedNotes) {
-    hsetArgs.push(note.id, JSON.stringify(note));
-  }
-  await redisPipeline([
-    hsetArgs,
-    ['SETNX', REDIS_VERSION_KEY, '1'],
-    ['SETNX', REDIS_EPOCH_KEY, '1'],
-    ['SET', REDIS_SEEDED_KEY, '1']
+async function ensureRedisSeeded() {
+  const [seeded, promptsMigrated] = await redisPipeline([
+    ['GET', REDIS_SEEDED_KEY],
+    ['GET', REDIS_PROMPTS_MIGRATION_KEY]
   ]);
+
+  if (!seeded) {
+    const seedNotes = buildSeedNotes();
+    const hsetArgs = ['HSET', REDIS_NOTES_HASH];
+    for (const note of seedNotes) {
+      hsetArgs.push(note.id, JSON.stringify(note));
+    }
+    await redisPipeline([
+      hsetArgs,
+      ['SETNX', REDIS_VERSION_KEY, '1'],
+      ['SETNX', REDIS_EPOCH_KEY, '1'],
+      ['SET', REDIS_SEEDED_KEY, '1'],
+      ['SET', REDIS_PROMPTS_MIGRATION_KEY, '1']
+    ]);
+    return;
+  }
+
+  // Safe one-time additive migration: adds folder "Промпты" via HSETNX
+  // without EVER overwriting or touching any existing notes edited live!
+  if (!promptsMigrated) {
+    const promptNotes = getAdditivePromptNotes();
+    if (promptNotes.length > 0) {
+      const cmds = promptNotes.map((note) => [
+        'HSETNX',
+        REDIS_NOTES_HASH,
+        note.id,
+        JSON.stringify(note)
+      ]);
+      cmds.push(['INCR', REDIS_VERSION_KEY]);
+      cmds.push(['SET', REDIS_PROMPTS_MIGRATION_KEY, '1']);
+      await redisPipeline(cmds);
+
+      const indexNote = promptNotes[0];
+      await recordActivity(
+        { uid: 'system_spirebound', name: 'Spirebound', color: '#ec4899' },
+        'created',
+        {
+          noteId: indexNote.id,
+          noteTitle: indexNote.title,
+          detail: `добавлена папка «Промпты» (${promptNotes.length} заметок, 32 промпта)`,
+          change: {
+            line: 1,
+            endLine: 1,
+            heading: indexNote.title,
+            added: ['Папка «Промпты»: 8 базовых персонажей + 24 подкласса'],
+            removed: []
+          }
+        }
+      ).catch(() => {});
+    } else {
+      await redisCommand(['SET', REDIS_PROMPTS_MIGRATION_KEY, '1']);
+    }
+  }
 }
 
 function parseRedisHash(rawArr) {
@@ -211,9 +259,30 @@ function createFreshLocalStore() {
     version: 1,
     resetEpoch: 1,
     notes: buildSeedNotes(),
+    migrations: { prompts_folder_v1: true },
     presence: {},
     activity: []
   };
+}
+
+function applyAdditiveLocalMigrations(store) {
+  store.migrations = store.migrations || {};
+  if (store.migrations.prompts_folder_v1) return false;
+
+  const existingIds = new Set(store.notes.map((n) => n.id));
+  const promptNotes = getAdditivePromptNotes();
+  let addedCount = 0;
+  for (const pn of promptNotes) {
+    if (!existingIds.has(pn.id)) {
+      store.notes.push(pn);
+      addedCount++;
+    }
+  }
+  store.migrations.prompts_folder_v1 = true;
+  if (addedCount > 0) {
+    store.version = (store.version || 1) + 1;
+  }
+  return true;
 }
 
 function loadLocalStore() {
@@ -227,6 +296,9 @@ function loadLocalStore() {
           parsed.resetEpoch = Number(parsed.resetEpoch || 1);
           parsed.presence = parsed.presence || {};
           parsed.activity = parsed.activity || [];
+          if (applyAdditiveLocalMigrations(parsed)) {
+            saveLocalStore(parsed);
+          }
           return parsed;
         }
       }
