@@ -35,7 +35,12 @@ const state = {
   collapsedFolders: new Set(),
   blocks: [],
   editingBlockIndex: null,
+  editingBlockInitialRaw: null,
   activeInlineTextarea: null,
+  highlightedBlockIndex: null,
+  inspectedActivity: null,
+  historyByNote: new Map(),
+  lastHistoryPushTs: 0,
   isTyping: false,
   typingTimer: null,
   dirtyNoteId: null,
@@ -110,9 +115,13 @@ const el = {
   onlineAvatars: document.getElementById('onlineAvatars'),
   onlineCountLabel: document.getElementById('onlineCountLabel'),
   collabBanner: document.getElementById('collabBanner'),
+  changeInspector: document.getElementById('changeInspector'),
 
   formattingToolbar: document.getElementById('formattingToolbar'),
+  undoBtn: document.getElementById('undoBtn'),
+  redoBtn: document.getElementById('redoBtn'),
   insertTableBtn: document.getElementById('insertTableBtn'),
+  shortcutsBtn: document.getElementById('shortcutsBtn'),
   quickSwitcherBtn: document.getElementById('quickSwitcherBtn'),
 
   liveDocPane: document.getElementById('liveDocPane'),
@@ -173,6 +182,9 @@ const el = {
   storageInfoSummary: document.getElementById('storageInfoSummary'),
   closeStorageInfoBtn: document.getElementById('closeStorageInfoBtn'),
 
+  shortcutsModal: document.getElementById('shortcutsModal'),
+  closeShortcutsBtn: document.getElementById('closeShortcutsBtn'),
+
   toast: document.getElementById('toast')
 };
 
@@ -206,6 +218,129 @@ function readLocalCache() {
     // ignore
   }
   return null;
+}
+
+// ============================================================================
+// Per-Note Undo / Redo History Engine
+// ============================================================================
+const MAX_HISTORY_STEPS = 80;
+
+function getNoteHistory(noteId) {
+  if (!state.historyByNote.has(noteId)) {
+    state.historyByNote.set(noteId, { undo: [], redo: [] });
+  }
+  return state.historyByNote.get(noteId);
+}
+
+function makeSnapshot(note) {
+  return {
+    title: note.title,
+    folder: note.folder || '',
+    content: note.content,
+    cursorLine: getCursorLine()
+  };
+}
+
+function snapshotsEqual(a, b) {
+  return a && b && a.title === b.title && a.folder === b.folder && a.content === b.content;
+}
+
+function pushUndoSnapshot(note, force = false) {
+  if (!note) return;
+  const now = Date.now();
+  if (!force && now - state.lastHistoryPushTs < 1200) return;
+
+  const hist = getNoteHistory(note.id);
+  const snap = makeSnapshot(note);
+  const top = hist.undo[hist.undo.length - 1];
+  if (snapshotsEqual(top, snap)) return;
+
+  hist.undo.push(snap);
+  if (hist.undo.length > MAX_HISTORY_STEPS) hist.undo.shift();
+  hist.redo.length = 0;
+  state.lastHistoryPushTs = now;
+  updateUndoRedoButtons();
+}
+
+function updateUndoRedoButtons() {
+  const note = getActiveNote();
+  if (!note) {
+    el.undoBtn.disabled = true;
+    el.redoBtn.disabled = true;
+    return;
+  }
+  const hist = getNoteHistory(note.id);
+  el.undoBtn.disabled = hist.undo.length === 0;
+  el.redoBtn.disabled = hist.redo.length === 0;
+}
+
+function applyHistorySnapshot(note, targetSnap, label) {
+  const prevContent = note.content;
+  state.editingBlockIndex = null;
+  state.editingBlockInitialRaw = null;
+  state.activeInlineTextarea = null;
+
+  note.title = targetSnap.title;
+  note.folder = targetSnap.folder;
+  note.content = targetSnap.content;
+  note.updatedAt = Date.now();
+  note.updatedBy = state.user?.name || '';
+
+  // Find which line changed so we can highlight/scroll directly to it
+  const oldLines = (prevContent || '').split('\n');
+  const newLines = (note.content || '').split('\n');
+  let diffLine = targetSnap.cursorLine || 1;
+  const minL = Math.min(oldLines.length, newLines.length);
+  for (let i = 0; i < minL; i++) {
+    if (oldLines[i] !== newLines[i]) {
+      diffLine = i + 1;
+      break;
+    }
+  }
+
+  renderAll(false);
+  updateUndoRedoButtons();
+  scheduleSave('edited');
+  showToast(label);
+
+  if (state.viewMode === 'live') {
+    const idx = findBlockIndexForLine(diffLine);
+    if (idx !== -1) {
+      flashAndScrollBlock(idx);
+    }
+  }
+}
+
+function performUndo() {
+  const note = getActiveNote();
+  if (!note) return;
+  const hist = getNoteHistory(note.id);
+  const currentSnap = makeSnapshot(note);
+  while (hist.undo.length > 0 && snapshotsEqual(hist.undo[hist.undo.length - 1], currentSnap)) {
+    hist.undo.pop();
+  }
+  if (hist.undo.length === 0) {
+    updateUndoRedoButtons();
+    showToast('Нечего отменять');
+    return;
+  }
+  const prevSnap = hist.undo.pop();
+  hist.redo.push(currentSnap);
+  applyHistorySnapshot(note, prevSnap, 'Отменено (Ctrl+Z)');
+}
+
+function performRedo() {
+  const note = getActiveNote();
+  if (!note) return;
+  const hist = getNoteHistory(note.id);
+  if (hist.redo.length === 0) {
+    showToast('Нечего повторять');
+    return;
+  }
+  const currentSnap = makeSnapshot(note);
+  const nextSnap = hist.redo.pop();
+  hist.undo.push(currentSnap);
+  applyHistorySnapshot(note, nextSnap, 'Повторено (Ctrl+Y)');
 }
 
 function getActiveNote() {
@@ -558,22 +693,31 @@ function applyRemoteNotes(remoteNotes, remoteVersion, remoteEpoch) {
 // ============================================================================
 // CRUD Operations
 // ============================================================================
-function selectNote(id) {
+function selectNote(id, { preserveInspector = false } = {}) {
   commitActiveBlockIfNeeded();
   if (state.dirtyNoteId && state.dirtyNoteId !== id) {
     flushPendingSave();
   }
   state.activeNoteId = id;
   state.editingBlockIndex = null;
+  state.editingBlockInitialRaw = null;
   state.activeInlineTextarea = null;
+  if (!preserveInspector) {
+    state.highlightedBlockIndex = null;
+    state.inspectedActivity = null;
+    renderChangeInspector();
+  }
   location.hash = encodeURIComponent(id);
   if (state.viewMode === 'graph') {
     setViewMode('live');
   }
   renderAll(false);
-  el.liveDocPane.scrollTop = 0;
-  el.readPane.scrollTop = 0;
-  el.sourcePane.scrollTop = 0;
+  updateUndoRedoButtons();
+  if (!preserveInspector) {
+    el.liveDocPane.scrollTop = 0;
+    el.readPane.scrollTop = 0;
+    el.sourcePane.scrollTop = 0;
+  }
   closeMobileSidebars();
   runSyncNow();
 }
@@ -760,9 +904,11 @@ function renderLiveDocument(fromRemote = false) {
   el.liveBlocksContainer.innerHTML = blocks
     .map((block, idx) => {
       const isEditing = state.editingBlockIndex === idx;
+      const isHighlighted = state.highlightedBlockIndex === idx;
       const blockPeers = findPeersForBlock(block, peers);
       const primaryPeer = blockPeers[0] || null;
       const peerClass = primaryPeer ? ' has-peer' : '';
+      const hlClass = isHighlighted ? ' diff-highlight' : '';
       const peerStyle = primaryPeer ? ` style="--peer-color:${escapeHtml(primaryPeer.color)}"` : '';
       const peerBadge = primaryPeer
         ? `<span class="block-peer-badge" style="background:${escapeHtml(primaryPeer.color)}">${escapeHtml(primaryPeer.name)}${primaryPeer.isTyping ? ' • печатает' : ''}</span>`
@@ -778,7 +924,7 @@ function renderLiveDocument(fromRemote = false) {
             ${peerBadge}
             <textarea class="block-editor-textarea ${kindClass}" data-inline-editor="${idx}" spellcheck="false">${escapeHtml(block.raw)}</textarea>
             <div class="block-editor-bar">
-              <span>Esc или клик вне блока — готово • Ctrl+Enter</span>
+              <span>Esc / Ctrl+Enter — готово • Ctrl+Z отмена • Ctrl+B/I/L формат</span>
               <div class="block-editor-actions">
                 <button type="button" class="block-done-btn" data-finish-block="${idx}">Готово</button>
               </div>
@@ -789,7 +935,7 @@ function renderLiveDocument(fromRemote = false) {
 
       const rendered = renderBlockHtml(block, noteTitleSet);
       return `
-        <div class="live-block${peerClass}" data-block-index="${idx}"${peerStyle}>
+        <div class="live-block${peerClass}${hlClass}" data-block-index="${idx}"${peerStyle}>
           ${peerBadge}
           <button type="button" class="block-edit-btn" data-edit-block="${idx}" title="Редактировать блок" aria-label="Редактировать блок">✎</button>
           <div class="live-block-rendered">${rendered}</div>
@@ -860,7 +1006,9 @@ function startEditingBlock(index, cursorAtEnd = true) {
   state.blocks = parseBlocks(note.content);
   if (index < 0 || index >= state.blocks.length) return;
 
+  pushUndoSnapshot(note, true);
   state.editingBlockIndex = index;
+  state.editingBlockInitialRaw = state.blocks[index].raw;
   renderLiveDocument(false);
 
   const ta = state.activeInlineTextarea;
@@ -885,11 +1033,19 @@ function commitActiveBlockIfNeeded(rerender = true) {
     note.updatedBy = state.user?.name || '';
     el.markdownEditor.value = note.content;
     scheduleSave('edited');
+  } else if (note) {
+    // Drop unused pre-edit snapshot if user closed the block without making any edits
+    const hist = getNoteHistory(note.id);
+    if (hist.undo.length > 0 && snapshotsEqual(hist.undo[hist.undo.length - 1], makeSnapshot(note))) {
+      hist.undo.pop();
+    }
   }
 
   state.editingBlockIndex = null;
+  state.editingBlockInitialRaw = null;
   state.activeInlineTextarea = null;
   state.isTyping = false;
+  updateUndoRedoButtons();
 
   if (rerender) {
     renderLiveDocument(false);
@@ -903,6 +1059,7 @@ function appendNewBlockAndEdit(initialText = '') {
   const note = getActiveNote();
   if (!note) return;
 
+  pushUndoSnapshot(note, true);
   const trimmedEnd = (note.content || '').replace(/\s+$/, '');
   const placeholder = initialText || 'Новый абзац';
   note.content = trimmedEnd ? `${trimmedEnd}\n\n${placeholder}` : placeholder;
@@ -912,6 +1069,7 @@ function appendNewBlockAndEdit(initialText = '') {
   state.blocks = parseBlocks(note.content);
   const lastIdx = state.blocks.length - 1;
   state.editingBlockIndex = lastIdx;
+  state.editingBlockInitialRaw = placeholder;
   renderLiveDocument(false);
 
   const ta = state.activeInlineTextarea;
@@ -1009,7 +1167,145 @@ function renderAll(fromRemote = false) {
   renderSideMetadata();
   renderStatusBar();
   renderPresenceAndActivity();
+  renderChangeInspector();
+  updateUndoRedoButtons();
   graph?.sync(state.notes, getActiveNote(), state.onlineUsers);
+}
+
+// ============================================================================
+// Activity Diff Inspector — Click any feed item to jump directly to the change
+// ============================================================================
+function findBlockIndexForLine(oneBasedLine) {
+  const target = Math.max(1, Number(oneBasedLine || 1));
+  if (!state.blocks.length) {
+    const note = getActiveNote();
+    if (note) state.blocks = parseBlocks(note.content);
+  }
+  if (!state.blocks.length) return -1;
+
+  for (let i = 0; i < state.blocks.length; i++) {
+    const b = state.blocks[i];
+    if (target >= b.startLine + 1 && target <= b.endLine + 1) return i;
+  }
+  // Nearest block above/below
+  let closest = 0;
+  let bestDist = Infinity;
+  for (let i = 0; i < state.blocks.length; i++) {
+    const d = Math.abs(state.blocks[i].startLine + 1 - target);
+    if (d < bestDist) {
+      bestDist = d;
+      closest = i;
+    }
+  }
+  return closest;
+}
+
+function flashAndScrollBlock(blockIdx) {
+  state.highlightedBlockIndex = blockIdx;
+  renderLiveDocument(false);
+  requestAnimationFrame(() => {
+    const blockEl = el.liveBlocksContainer.querySelector(`.live-block[data-block-index="${blockIdx}"]`);
+    if (blockEl) {
+      blockEl.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    }
+  });
+}
+
+function scrollSourceEditorToLine(oneBasedLine) {
+  const ed = el.markdownEditor;
+  const lines = ed.value.split('\n');
+  const idx = Math.min(Math.max(0, (oneBasedLine || 1) - 1), Math.max(0, lines.length - 1));
+  let offset = 0;
+  for (let i = 0; i < idx; i++) offset += lines[i].length + 1;
+  const endOffset = offset + (lines[idx]?.length || 0);
+  ed.focus();
+  ed.setSelectionRange(offset, endOffset);
+  const approxY = idx * 22;
+  el.sourcePane.scrollTo({ top: Math.max(0, approxY - 160), behavior: 'smooth' });
+}
+
+function renderChangeInspector() {
+  const item = state.inspectedActivity;
+  if (!item) {
+    el.changeInspector.classList.add('hidden');
+    el.changeInspector.innerHTML = '';
+    return;
+  }
+
+  const ch = item.change || null;
+  const locParts = [];
+  if (ch?.line) {
+    locParts.push(ch.endLine && ch.endLine > ch.line ? `стр. ${ch.line}–${ch.endLine}` : `стр. ${ch.line}`);
+  }
+  if (ch?.heading) locParts.push(`§ ${ch.heading}`);
+  const locPill = locParts.length
+    ? `<span class="change-loc-pill">${escapeHtml(locParts.join(' • '))}</span>`
+    : '';
+
+  const delHtml = (ch?.removed || [])
+    .map((line) => `<div class="diff-line diff-line-del">− ${escapeHtml(line)}</div>`)
+    .join('');
+  const addHtml = (ch?.added || [])
+    .map((line) => `<div class="diff-line diff-line-add">+ ${escapeHtml(line)}</div>`)
+    .join('');
+  const diffBody =
+    delHtml || addHtml
+      ? `<div class="change-diff-lines">${delHtml}${addHtml}</div>`
+      : `<div class="empty-muted" style="font-size:11.5px">Подробный дифф доступен для новых правок после обновления.</div>`;
+
+  const canEdit = Boolean(item.noteId && state.notes.some((n) => n.id === item.noteId));
+
+  el.changeInspector.innerHTML = `
+    <div class="change-inspector-head">
+      <div class="change-inspector-meta">
+        <span class="presence-dot" style="background:${escapeHtml(item.color || '#f59e0b')}"></span>
+        <strong>${escapeHtml(item.name)}</strong>
+        <span>${actionToRussian(item.action)}</span>
+        ${item.noteTitle ? `<span class="activity-target">«${escapeHtml(item.noteTitle)}»</span>` : ''}
+        ${locPill}
+        <span style="color:var(--text-muted);font-size:11px">${formatRelativeTime(item.ts)}</span>
+      </div>
+      <div class="change-inspector-actions">
+        ${canEdit ? `<button type="button" class="block-done-btn" data-jump-edit-block="1">Редактировать это место</button>` : ''}
+        <button type="button" class="icon-btn icon-btn-sm" data-close-inspector="1" title="Закрыть">✕</button>
+      </div>
+    </div>
+    ${diffBody}
+  `;
+  el.changeInspector.classList.remove('hidden');
+}
+
+function inspectActivityItem(activityId) {
+  const item = (state.activity || []).find((a) => a.id === activityId);
+  if (!item) return;
+
+  state.inspectedActivity = item;
+
+  if (item.noteId && state.notes.some((n) => n.id === item.noteId)) {
+    const needSwitchNote = state.activeNoteId !== item.noteId;
+    if (needSwitchNote) {
+      selectNote(item.noteId, { preserveInspector: true });
+    } else if (state.viewMode === 'graph') {
+      setViewMode('live');
+    }
+
+    const targetLine = item.change?.line || 1;
+    if (state.viewMode === 'source') {
+      scrollSourceEditorToLine(targetLine);
+    } else {
+      if (state.viewMode === 'read') setViewMode('live');
+      const blockIdx = findBlockIndexForLine(targetLine);
+      if (blockIdx !== -1) {
+        flashAndScrollBlock(blockIdx);
+      }
+    }
+  } else if (item.action === 'deleted') {
+    showToast(`Заметка «${item.noteTitle}» была удалена — показано содержимое`);
+  }
+
+  renderChangeInspector();
+  renderPresenceAndActivity();
+  closeMobileSidebars();
 }
 
 function renderHeaderInputs(fromRemote = false) {
@@ -1342,19 +1638,41 @@ function renderPresenceAndActivity() {
     el.activityFeed.innerHTML = '<div class="empty-muted">Пока нет событий</div>';
   } else {
     el.activityFeed.innerHTML = feed
-      .slice(0, 25)
+      .slice(0, 30)
       .map((item) => {
+        const selected = state.inspectedActivity?.id === item.id;
         const targetHtml = item.noteTitle
           ? ` <span class="activity-target">«${escapeHtml(item.noteTitle)}»</span>`
           : '';
         const detailHtml = item.detail
           ? ` <span style="color:var(--text-muted)">${escapeHtml(item.detail)}</span>`
           : '';
+        const ch = item.change;
+        const whereParts = [];
+        if (ch?.line) whereParts.push(`стр. ${ch.line}`);
+        if (ch?.heading) whereParts.push(`§ ${ch.heading}`);
+        const whereHtml = whereParts.length
+          ? `<div><span class="activity-where">${escapeHtml(whereParts.join(' • '))}</span></div>`
+          : '';
+
+        let snippetHtml = '';
+        if (ch?.added?.length) {
+          snippetHtml = `<div class="activity-snippet">+ ${escapeHtml(ch.added[0])}</div>`;
+        } else if (ch?.removed?.length) {
+          snippetHtml = `<div class="activity-snippet del">− ${escapeHtml(ch.removed[0])}</div>`;
+        }
+
+        const hasTarget = Boolean(item.noteId || ch);
         return `
-          <div class="activity-item" data-note-id="${escapeHtml(item.noteId || '')}">
+          <div class="activity-item ${selected ? 'selected' : ''}" data-activity-id="${escapeHtml(item.id)}" role="button" tabindex="0">
             <span class="presence-dot" style="background:${escapeHtml(item.color || '#a855f7')};margin-right:6px"></span>
             <span class="activity-actor">${escapeHtml(item.name)}</span> ${actionToRussian(item.action)}${targetHtml}${detailHtml}
-            <span class="activity-time">${formatRelativeTime(item.ts)}</span>
+            ${whereHtml}
+            ${snippetHtml}
+            <div class="activity-foot">
+              <span>${formatRelativeTime(item.ts)}</span>
+              ${hasTarget ? '<span class="activity-jump-hint">Показать место →</span>' : ''}
+            </div>
           </div>
         `;
       })
@@ -1459,6 +1777,7 @@ function insertLinePrefix(prefix) {
 function onSourceEditorInput() {
   const note = getActiveNote();
   if (!note) return;
+  pushUndoSnapshot(note, false);
   note.content = el.markdownEditor.value;
   note.updatedAt = Date.now();
   note.updatedBy = state.user?.name || '';
@@ -1479,6 +1798,7 @@ function onSourceEditorInput() {
 function toggleCheckbox(lineIndex) {
   const note = getActiveNote();
   if (!note) return;
+  pushUndoSnapshot(note, true);
   const lines = note.content.replace(/\r\n/g, '\n').split('\n');
   if (lines[lineIndex] === undefined) return;
   if (/\[ \]/.test(lines[lineIndex])) {
@@ -1586,6 +1906,35 @@ el.insertTableBtn.addEventListener('click', () => {
     insertWrap('| Колонка 1 | Колонка 2 |\n| :--- | :--- |\n| ', ' | Значение |');
   }
 });
+el.undoBtn.addEventListener('click', performUndo);
+el.redoBtn.addEventListener('click', performRedo);
+el.shortcutsBtn.addEventListener('click', () => el.shortcutsModal.classList.remove('hidden'));
+el.closeShortcutsBtn.addEventListener('click', () => el.shortcutsModal.classList.add('hidden'));
+el.shortcutsModal.addEventListener('click', (e) => {
+  if (e.target === el.shortcutsModal) el.shortcutsModal.classList.add('hidden');
+});
+
+el.changeInspector.addEventListener('click', (e) => {
+  if (e.target.closest('[data-close-inspector]')) {
+    state.inspectedActivity = null;
+    state.highlightedBlockIndex = null;
+    renderChangeInspector();
+    renderLiveDocument(false);
+    renderPresenceAndActivity();
+    return;
+  }
+  if (e.target.closest('[data-jump-edit-block]')) {
+    const line = state.inspectedActivity?.change?.line || 1;
+    if (state.viewMode === 'source') {
+      scrollSourceEditorToLine(line);
+    } else {
+      if (state.viewMode !== 'live') setViewMode('live');
+      const idx = findBlockIndexForLine(line);
+      if (idx !== -1) startEditingBlock(idx, true);
+    }
+  }
+});
+
 el.quickSwitcherBtn.addEventListener('click', openQuickSwitcher);
 
 // Live Preview Document interactions
@@ -1689,6 +2038,7 @@ el.markdownEditor.addEventListener('keydown', (e) => {
 el.noteTitleInput.addEventListener('input', () => {
   const note = getActiveNote();
   if (!note) return;
+  pushUndoSnapshot(note, false);
   note.title = el.noteTitleInput.value;
   note.updatedAt = Date.now();
   renderFolderTree();
@@ -1700,6 +2050,7 @@ el.noteTitleInput.addEventListener('input', () => {
 el.noteFolderInput.addEventListener('input', () => {
   const note = getActiveNote();
   if (!note) return;
+  pushUndoSnapshot(note, false);
   note.folder = el.noteFolderInput.value.trim().replace(/^\/+|\/+$/g, '');
   note.updatedAt = Date.now();
   renderFolderTree();
@@ -1780,8 +2131,10 @@ el.onlineUsersList.addEventListener('click', (e) => {
 });
 
 el.activityFeed.addEventListener('click', (e) => {
-  const item = e.target.closest('[data-note-id]');
-  if (item && item.dataset.noteId) selectNote(item.dataset.noteId);
+  const item = e.target.closest('[data-activity-id]');
+  if (item && item.dataset.activityId) {
+    inspectActivityItem(item.dataset.activityId);
+  }
 });
 
 // New note modal
@@ -1952,22 +2305,164 @@ el.resetVaultBtn.addEventListener('click', () => {
   );
 });
 
-// Global shortcuts
+// Global keyboard shortcuts (layout-independent via e.code: works on both RU & EN!)
 window.addEventListener('keydown', (e) => {
   if (!state.user) return;
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
-    e.preventDefault();
-    openQuickSwitcher();
-  } else if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
+  const mod = e.ctrlKey || e.metaKey;
+  const code = e.code;
+  const activeTag = document.activeElement?.tagName;
+  const isEditingText = activeTag === 'TEXTAREA' || activeTag === 'INPUT';
+  const isInNoteEditor =
+    document.activeElement === el.markdownEditor ||
+    document.activeElement === state.activeInlineTextarea;
+
+  // Undo: Ctrl+Z (supports both native typing undo inside open block AND document-level multi-block undo)
+  if (mod && !e.shiftKey && !e.altKey && code === 'KeyZ') {
+    if (document.activeElement === state.activeInlineTextarea) {
+      // Let browser native undo unwind typing inside the currently open block first;
+      // once back to the block's opening text, step backward in document history!
+      if (state.activeInlineTextarea.value !== state.editingBlockInitialRaw) {
+        return;
+      }
+      e.preventDefault();
+      performUndo();
+      return;
+    }
+    if (document.activeElement === el.markdownEditor) {
+      // Let native textarea undo work while typing raw markdown unless stack has cross-mode edits
+      return;
+    }
+    if (!isEditingText) {
+      e.preventDefault();
+      performUndo();
+      return;
+    }
+  }
+
+  // Redo: Ctrl+Y or Ctrl+Shift+Z
+  if ((mod && !e.shiftKey && code === 'KeyY') || (mod && e.shiftKey && code === 'KeyZ')) {
+    if (document.activeElement === el.markdownEditor) return;
+    if (
+      document.activeElement === state.activeInlineTextarea &&
+      state.activeInlineTextarea.value !== state.editingBlockInitialRaw
+    ) {
+      return;
+    }
+    if (!isEditingText || document.activeElement === state.activeInlineTextarea) {
+      e.preventDefault();
+      performRedo();
+      return;
+    }
+  }
+
+  // Save now: Ctrl+S
+  if (mod && code === 'KeyS') {
     e.preventDefault();
     commitActiveBlockIfNeeded(true);
     flushPendingSave('edited');
     showToast('Сохранено');
-  } else if (e.key === 'Escape') {
+    return;
+  }
+
+  // Quick Switcher: Ctrl+K
+  if (mod && code === 'KeyK') {
+    e.preventDefault();
+    openQuickSwitcher();
+    return;
+  }
+
+  // Search vault: Ctrl+Shift+F
+  if (mod && e.shiftKey && code === 'KeyF') {
+    e.preventDefault();
+    if (el.leftSidebar.classList.contains('collapsed-desktop')) toggleLeftSidebar();
+    el.searchInput.focus();
+    el.searchInput.select();
+    return;
+  }
+
+  // New note: Alt+N
+  if (e.altKey && !mod && code === 'KeyN') {
+    e.preventDefault();
+    openNewNoteModal();
+    return;
+  }
+
+  // Cycle view modes (Живой -> Исходник -> Чтение -> Живой): Ctrl+E
+  if (mod && !e.shiftKey && code === 'KeyE') {
+    e.preventDefault();
+    const order = ['live', 'source', 'read'];
+    const next = order[(order.indexOf(state.viewMode) + 1) % order.length];
+    setViewMode(next);
+    const names = { live: 'Живой', source: 'Исходник', read: 'Чтение' };
+    showToast(`Режим: ${names[next]}`);
+    return;
+  }
+
+  // Toggle Fullscreen Graph: Ctrl+G
+  if (mod && !e.shiftKey && code === 'KeyG') {
+    e.preventDefault();
+    setViewMode(state.viewMode === 'graph' ? 'live' : 'graph');
+    return;
+  }
+
+  // Toggle Left / Right Sidebars: Ctrl+\ and Ctrl+Shift+\
+  if (mod && code === 'Backslash') {
+    e.preventDefault();
+    if (e.shiftKey) toggleRightSidebar(false);
+    else toggleLeftSidebar();
+    return;
+  }
+
+  // Shortcuts help modal: Ctrl+/
+  if (mod && code === 'Slash') {
+    e.preventDefault();
+    el.shortcutsModal.classList.toggle('hidden');
+    return;
+  }
+
+  // Text formatting inside Live block or Source editor (Ctrl+B, Ctrl+I, Ctrl+L, Ctrl+Shift+H, Ctrl+Shift+C)
+  if (mod && (isInNoteEditor || (!isEditingText && state.viewMode === 'live'))) {
+    if (!e.shiftKey && code === 'KeyB') {
+      e.preventDefault();
+      insertWrap('**', '**');
+      return;
+    }
+    if (!e.shiftKey && code === 'KeyI') {
+      e.preventDefault();
+      insertWrap('*', '*');
+      return;
+    }
+    if (!e.shiftKey && code === 'KeyL') {
+      e.preventDefault();
+      insertWrap('[[', ']]');
+      return;
+    }
+    if (e.shiftKey && code === 'KeyH') {
+      e.preventDefault();
+      insertWrap('==', '==');
+      return;
+    }
+    if (e.shiftKey && code === 'KeyC') {
+      e.preventDefault();
+      insertWrap('`', '`');
+      return;
+    }
+  }
+
+  // Escape closes modals or clears diff inspector
+  if (e.key === 'Escape') {
     el.quickSwitcherModal.classList.add('hidden');
     el.newNoteModal.classList.add('hidden');
     el.storageInfoModal.classList.add('hidden');
+    el.shortcutsModal.classList.add('hidden');
     closeConfirm();
+    if (state.inspectedActivity && !isInNoteEditor) {
+      state.inspectedActivity = null;
+      state.highlightedBlockIndex = null;
+      renderChangeInspector();
+      renderLiveDocument(false);
+      renderPresenceAndActivity();
+    }
   }
 });
 

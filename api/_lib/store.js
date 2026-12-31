@@ -68,6 +68,58 @@ function buildSeedNotes() {
   }));
 }
 
+function findNearestHeading(lines, zeroBasedLine) {
+  const limit = Math.min(Math.max(0, zeroBasedLine), lines.length - 1);
+  for (let i = limit; i >= 0; i--) {
+    const m = lines[i].match(/^#{1,3}\s+(.+)$/);
+    if (m) return m[1].replace(/[*_`]/g, '').trim().slice(0, 70);
+  }
+  return '';
+}
+
+function computeEditDiff(oldText = '', newText = '') {
+  const oldLines = String(oldText || '').replace(/\r\n/g, '\n').split('\n');
+  const newLines = String(newText || '').replace(/\r\n/g, '\n').split('\n');
+
+  let prefix = 0;
+  const minLen = Math.min(oldLines.length, newLines.length);
+  while (prefix < minLen && oldLines[prefix] === newLines[prefix]) {
+    prefix++;
+  }
+
+  let oldEnd = oldLines.length - 1;
+  let newEnd = newLines.length - 1;
+  while (oldEnd >= prefix && newEnd >= prefix && oldLines[oldEnd] === newLines[newEnd]) {
+    oldEnd--;
+    newEnd--;
+  }
+
+  // If identical, fallback to line 1
+  if (prefix === oldLines.length && prefix === newLines.length) {
+    return null;
+  }
+
+  const removed = oldLines
+    .slice(prefix, oldEnd + 1)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(0, 4)
+    .map((l) => l.slice(0, 140));
+
+  const added = newLines
+    .slice(prefix, newEnd + 1)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(0, 4)
+    .map((l) => l.slice(0, 140));
+
+  const line = Math.min(prefix + 1, Math.max(1, newLines.length));
+  const endLine = Math.max(line, Math.min(newEnd + 1, Math.max(1, newLines.length)));
+  const heading = findNearestHeading(newLines, line - 1);
+
+  return { line, endLine, heading, added, removed };
+}
+
 function sortNotesList(notes) {
   return [...notes].sort((a, b) => {
     const oa = Number.isFinite(a.order) ? a.order : 10_000;
@@ -309,10 +361,25 @@ export async function createNoteInStore(session, { title: rawTitle, folder: rawF
     resetEpoch = store.resetEpoch || 1;
   }
 
+  const firstLines = note.content
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(0, 3)
+    .map((l) => l.slice(0, 140));
+
   const activity = await recordActivity(session, 'created', {
     noteId: note.id,
     noteTitle: note.title,
-    detail: folder ? `в папке ${folder}` : 'в корне хранилища'
+    detail: folder ? `в папке ${folder}` : 'в корне хранилища',
+    change: {
+      line: 1,
+      endLine: Math.max(1, firstLines.length),
+      heading: note.title,
+      added: firstLines,
+      removed: []
+    }
   });
 
   return { note, version, resetEpoch, activity };
@@ -403,10 +470,22 @@ export async function updateNoteInStore(session, { id, title, folder, content, a
         ? 'renamed'
         : 'edited';
 
+  let change = computeEditDiff(existing.content, nextContent);
+  if (!change && titleChanged) {
+    change = {
+      line: 1,
+      endLine: 1,
+      heading: nextTitle,
+      added: [nextTitle],
+      removed: [existing.title]
+    };
+  }
+
   const activity = await recordActivity(session, logAction, {
     noteId: updated.id,
     noteTitle: updated.title,
-    detail: titleChanged ? `← ${existing.title}` : ''
+    detail: titleChanged ? `← ${existing.title}` : '',
+    change
   });
 
   return { note: updated, version, resetEpoch, activity };
@@ -442,9 +521,24 @@ export async function deleteNoteInStore(session, id) {
     resetEpoch = store.resetEpoch || 1;
   }
 
+  const deletedPreview = (target.content || '')
+    .replace(/\r\n/g, '\n')
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(0, 3)
+    .map((l) => l.slice(0, 140));
+
   const activity = await recordActivity(session, 'deleted', {
     noteId: null,
-    noteTitle: target.title
+    noteTitle: target.title,
+    change: {
+      line: 1,
+      endLine: 1,
+      heading: target.title,
+      added: [],
+      removed: deletedPreview
+    }
   });
 
   return { deletedId: id, version, resetEpoch, activity };
@@ -585,7 +679,11 @@ export async function getActivityList() {
   return loadLocalStore().activity || [];
 }
 
-export async function recordActivity(session, action, { noteId = null, noteTitle = '', detail = '' } = {}) {
+export async function recordActivity(
+  session,
+  action,
+  { noteId = null, noteTitle = '', detail = '', change = null } = {}
+) {
   const now = Date.now();
   const entry = {
     id: `act_${now}_${crypto.randomBytes(3).toString('hex')}`,
@@ -596,6 +694,7 @@ export async function recordActivity(session, action, { noteId = null, noteTitle
     noteId,
     noteTitle,
     detail,
+    change,
     ts: now
   };
 
@@ -609,7 +708,26 @@ export async function recordActivity(session, action, { noteId = null, noteTitle
     list[0].noteId === noteId &&
     now - list[0].ts < 15_000
   ) {
-    list[0] = { ...list[0], noteTitle, detail, ts: now };
+    const prevChange = list[0].change;
+    const sameSpot =
+      prevChange &&
+      change &&
+      Math.abs((prevChange.line || 1) - (change.line || 1)) <= 6;
+
+    if (sameSpot) {
+      // Keep original "removed" baseline from start of burst while updating latest "added"
+      const mergedChange = {
+        line: Math.min(prevChange.line || 1, change.line || 1),
+        endLine: Math.max(prevChange.endLine || 1, change.endLine || 1),
+        heading: change.heading || prevChange.heading || '',
+        removed: prevChange.removed?.length ? prevChange.removed : change.removed || [],
+        added: change.added?.length ? change.added : prevChange.added || []
+      };
+      list[0] = { ...list[0], noteTitle, detail, change: mergedChange, ts: now };
+    } else {
+      // Different section of the same note — keep as its own clickable jump item!
+      list = [entry, ...list].slice(0, MAX_ACTIVITY_ITEMS);
+    }
   } else {
     list = [entry, ...list].slice(0, MAX_ACTIVITY_ITEMS);
   }

@@ -175,22 +175,29 @@
         <!-- Live Collaborators on Current Note Banner -->
         <div id="collabBanner" class="collab-banner hidden" role="status"></div>
 
+        <!-- Activity Change Inspector (shows exact diff when clicking Activity Feed) -->
+        <div id="changeInspector" class="change-inspector hidden" role="region" aria-label="Просмотр изменения"></div>
+
         <!-- Formatting Toolbar (Works in both Live inline block & Source modes) -->
         <div id="formattingToolbar" class="toolbar" aria-label="Форматирование Markdown">
-          <button type="button" data-wrap-before="**" data-wrap-after="**" class="tb-btn tb-bold" title="Жирный">B</button>
-          <button type="button" data-wrap-before="*" data-wrap-after="*" class="tb-btn tb-italic" title="Курсив">I</button>
-          <button type="button" data-wrap-before="==" data-wrap-after="==" class="tb-btn" title="Выделение ==текст==">==</button>
+          <button type="button" id="undoBtn" class="tb-btn" title="Отменить (Ctrl+Z)" disabled>↶</button>
+          <button type="button" id="redoBtn" class="tb-btn" title="Повторить (Ctrl+Y / Ctrl+Shift+Z)" disabled>↷</button>
+          <span class="tb-sep"></span>
+          <button type="button" data-wrap-before="**" data-wrap-after="**" class="tb-btn tb-bold" title="Жирный (Ctrl+B)">B</button>
+          <button type="button" data-wrap-before="*" data-wrap-after="*" class="tb-btn tb-italic" title="Курсив (Ctrl+I)">I</button>
+          <button type="button" data-wrap-before="==" data-wrap-after="==" class="tb-btn" title="Выделение ==текст== (Ctrl+Shift+H)">==</button>
           <span class="tb-sep"></span>
           <button type="button" data-prefix="## " class="tb-btn" title="Заголовок H2">H2</button>
           <button type="button" data-prefix="### " class="tb-btn" title="Заголовок H3">H3</button>
           <span class="tb-sep"></span>
-          <button type="button" data-wrap-before="`" data-wrap-after="`" class="tb-btn tb-mono" title="Код">&lt;/&gt;</button>
+          <button type="button" data-wrap-before="`" data-wrap-after="`" class="tb-btn tb-mono" title="Код (Ctrl+Shift+C)">&lt;/&gt;</button>
           <button type="button" data-prefix="- [ ] " class="tb-btn" title="Чекбокс задачи">☑ Задача</button>
           <button type="button" data-prefix="> [!tip] " class="tb-btn" title="Obsidian Callout">Callout</button>
           <button type="button" id="insertTableBtn" class="tb-btn" title="Вставить таблицу">Таблица</button>
           <span class="tb-sep"></span>
-          <button type="button" data-wrap-before="[[" data-wrap-after="]]" class="tb-btn tb-wikilink" title="Вики-ссылка">[[Ссылка]]</button>
-          <button type="button" id="quickSwitcherBtn" class="tb-btn tb-right" title="Быстрый переход (Ctrl+K)">⌘ Быстрый переход</button>
+          <button type="button" data-wrap-before="[[" data-wrap-after="]]" class="tb-btn tb-wikilink" title="Вики-ссылка (Ctrl+L)">[[Ссылка]]</button>
+          <button type="button" id="shortcutsBtn" class="tb-btn tb-right" title="Горячие клавиши (Ctrl+/)">⌨ Клавиши</button>
+          <button type="button" id="quickSwitcherBtn" class="tb-btn" title="Быстрый переход (Ctrl+K)">⌘ Переход</button>
         </div>
 
         <!-- SINGLE-PANE WORKSPACE VIEWS -->
@@ -346,6 +353,43 @@
       <div class="modal-actions">
         <button type="button" id="confirmCancelBtn" class="btn-secondary">Отмена</button>
         <button type="button" id="confirmOkBtn" class="btn-danger">Подтвердить</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== KEYBOARD SHORTCUTS MODAL (Ctrl+/) ==================== -->
+  <div id="shortcutsModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Горячие клавиши">
+    <div class="modal-card modal-wide">
+      <h2 class="modal-title">Горячие клавиши (работают на RU и EN раскладке)</h2>
+      <div class="shortcuts-grid">
+        <div class="shortcut-group">
+          <div class="shortcut-group-title">История и сохранение</div>
+          <div class="shortcut-row"><span>Отменить правку (Undo)</span><kbd>Ctrl + Z</kbd></div>
+          <div class="shortcut-row"><span>Повторить правку (Redo)</span><kbd>Ctrl + Y / Ctrl + Shift + Z</kbd></div>
+          <div class="shortcut-row"><span>Сохранить сейчас</span><kbd>Ctrl + S</kbd></div>
+          <div class="shortcut-row"><span>Завершить редактирование блока</span><kbd>Esc / Ctrl + Enter</kbd></div>
+        </div>
+        <div class="shortcut-group">
+          <div class="shortcut-group-title">Навигация и вид</div>
+          <div class="shortcut-row"><span>Быстрый переход к заметке</span><kbd>Ctrl + K</kbd></div>
+          <div class="shortcut-row"><span>Поиск по хранилищу</span><kbd>Ctrl + Shift + F</kbd></div>
+          <div class="shortcut-row"><span>Новая заметка</span><kbd>Alt + N</kbd></div>
+          <div class="shortcut-row"><span>Режим (Живой / Исходник / Чтение)</span><kbd>Ctrl + E</kbd></div>
+          <div class="shortcut-row"><span>Полноэкранный граф</span><kbd>Ctrl + G</kbd></div>
+          <div class="shortcut-row"><span>Левая / правая панель</span><kbd>Ctrl + \ / Ctrl + Shift + \</kbd></div>
+        </div>
+        <div class="shortcut-group">
+          <div class="shortcut-group-title">Форматирование текста</div>
+          <div class="shortcut-row"><span>Жирный текст</span><kbd>Ctrl + B</kbd></div>
+          <div class="shortcut-row"><span>Курсив</span><kbd>Ctrl + I</kbd></div>
+          <div class="shortcut-row"><span>Выделение ==маркером==</span><kbd>Ctrl + Shift + H</kbd></div>
+          <div class="shortcut-row"><span>Вставить [[Вики-ссылку]]</span><kbd>Ctrl + L</kbd></div>
+          <div class="shortcut-row"><span>Встроенный `код`</span><kbd>Ctrl + Shift + C</kbd></div>
+          <div class="shortcut-row"><span>Переход между блоками</span><kbd>↑ / ↓ на краю блока</kbd></div>
+        </div>
+      </div>
+      <div class="modal-actions" style="margin-top:16px">
+        <button type="button" id="closeShortcutsBtn" class="btn-primary">Закрыть</button>
       </div>
     </div>
   </div>
