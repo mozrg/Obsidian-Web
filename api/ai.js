@@ -22,8 +22,29 @@ const ALLOWED_SCOPES = new Set(['all', 'note', 'none']);
 const MAX_FULL_VAULT_CHARS = 220_000;
 const MAX_SINGLE_NOTE_CHARS = 24_000;
 
-const SYSTEM_INSTRUCTION =
+const BASE_SYSTEM_INSTRUCTION =
   'Ты — ведущий геймдизайнер и технический ассистент проекта Spirebound (кооперативный 3D action-roguelike в Roblox в сеттинге мрачного средневекового фольклора и высокого фэнтези). У тебя есть доступ к полной живой базе знаний сайта Obsidian Web (все заметки проекта, системы, классы, реликвии, промпты, баги и журнал). Всегда опирайся на реальные заметки и свежие правки команды из контекста, находи связи между системами и ссылайся на заметки через [[Название заметки]]. Отвечай по-русски, живо, конкретно и структурированно в Obsidian Markdown (списки, таблицы, callout-блоки, код Luau). Без лишней воды.';
+
+const EDIT_CAPABILITY_INSTRUCTION = `
+
+ВОЗМОЖНОСТЬ РЕДАКТИРОВАНИЯ ЗАМЕТОК (ТОЛЬКО С РАЗРЕШЕНИЯ ПОЛЬЗОВАТЕЛЯ):
+Когда пользователь просит отредактировать, дополнить, исправить, удалить фрагмент или создать заметку (или прямо просит записать идеи в базу), кратко объясни изменение и добавь в ответ один или несколько блоков формата:
+\`\`\`spirebound-edit
+{
+  "action": "replace" | "append" | "create" | "rewrite",
+  "noteTitle": "Точное название заметки из оглавления сайта (или название новой заметки)",
+  "folder": "Папка (только для action=create, например Spirebound/Systems или Промпты)",
+  "summary": "Короткое описание правки на русском (до 80 символов)",
+  "find": "ТОЧНЫЙ дословный фрагмент из существующей заметки (только для action=replace, 1–6 строк чтобы однозначно совпал)",
+  "replace": "Новый текст вместо find (только для action=replace; пустая строка \\"\\" удаляет фрагмент)",
+  "content": "Готовый Obsidian Markdown (для action=append, create или rewrite)"
+}
+\`\`\`
+Правила для блоков spirebound-edit:
+1. Внутри блока \`\`\`spirebound-edit пиши ТОЛЬКО валидный JSON (экранируй переносы строк как \\n и кавычки как \\").
+2. Для изменения существующей заметки всегда предпочитай точечный "replace" или "append", а "rewrite" используй только если тебя явно попросили переписать заметку целиком.
+3. Никогда не говори, что правка уже применена — пользователь увидит карточку с diff и нажмёт «Применить».
+4. Если пользователь просто общается или задаёт вопрос без просьбы что-то менять/записывать в заметки — НЕ добавляй блоки spirebound-edit.`;
 
 function resolveApiKey(req) {
   const envKey = (process.env.GEMINI_API_KEY || '').trim();
@@ -181,6 +202,10 @@ async function handleStreamingChat(req, res, session, body, key) {
   }
   const includePrompts = body.includePrompts !== false;
   const includeUnsaved = body.includeUnsaved !== false;
+  const allowEdits = body.allowEdits !== false;
+  const systemInstruction = allowEdits
+    ? `${BASE_SYSTEM_INSTRUCTION}${EDIT_CAPABILITY_INSTRUCTION}`
+    : BASE_SYSTEM_INSTRUCTION;
 
   const noteId = typeof body.noteId === 'string' ? body.noteId : '';
   const noteTitle = typeof body.noteTitle === 'string' ? body.noteTitle.slice(0, 140) : '';
@@ -290,7 +315,7 @@ async function handleStreamingChat(req, res, session, body, key) {
 
   const payload = {
     model,
-    system_instruction: SYSTEM_INSTRUCTION,
+    system_instruction: systemInstruction,
     input: inputText,
     stream: true,
     store: true,
@@ -306,7 +331,9 @@ async function handleStreamingChat(req, res, session, body, key) {
   const onClientClose = () => {
     if (!res.writableEnded) upstreamAbort.abort();
   };
-  req.on?.('close', onClientClose);
+  // IMPORTANT: listen on res 'close' (NOT req 'close'!) because in Node 18+/22+
+  // req emits 'close' as soon as the POST body is read, which would prematurely abort upstream!
+  res.on?.('close', onClientClose);
 
   // Keep Vercel/proxy SSE stream warm while waiting for model thinking
   const heartbeat = setInterval(() => {
@@ -317,7 +344,7 @@ async function handleStreamingChat(req, res, session, body, key) {
 
   const cleanup = () => {
     clearInterval(heartbeat);
-    req.off?.('close', onClientClose);
+    res.off?.('close', onClientClose);
   };
 
   const callUpstream = async (reqPayload) =>

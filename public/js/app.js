@@ -25,7 +25,7 @@ const PREF_COLOR_KEY = 'spirebound_user_color';
 const VAULT_CACHE_KEY = 'spirebound_vault_cache_v3';
 const SESSION_AI_KEY = 'spirebound_session_gemini_key';
 const AI_CHAT_STORAGE_KEY = 'spirebound_ai_chat_history_v1';
-const AI_PREFS_STORAGE_KEY = 'spirebound_ai_prefs_v1';
+const AI_PREFS_STORAGE_KEY = 'spirebound_ai_prefs_v2';
 const SYNC_ACTIVE_MS = 650;
 const SYNC_IDLE_MS = 2400;
 const SAVE_DEBOUNCE_MS = 180;
@@ -77,6 +77,7 @@ const state = {
   aiContextScope: 'all', // 'all' | 'note' | 'none'
   aiIncludePrompts: true,
   aiIncludeUnsaved: true,
+  aiAllowEdits: true,
   aiContextVaultVersion: null,
   aiContextKey: '',
   aiAspectRatio: '1:1',
@@ -246,6 +247,7 @@ const el = {
   aiContextOptionsGroup: document.getElementById('aiContextOptionsGroup'),
   aiIncludePromptsCheck: document.getElementById('aiIncludePromptsCheck'),
   aiIncludeUnsavedCheck: document.getElementById('aiIncludeUnsavedCheck'),
+  aiAllowEditsCheck: document.getElementById('aiAllowEditsCheck'),
   aiChatInput: document.getElementById('aiChatInput'),
   aiChatSendBtn: document.getElementById('aiChatSendBtn'),
   aiChatStopBtn: document.getElementById('aiChatStopBtn'),
@@ -3160,7 +3162,15 @@ const AI_SVG = {
   compass:
     '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"></circle><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"></polygon></svg>',
   search:
-    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>'
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="8"></circle><line x1="21" y1="21" x2="16.65" y2="16.65"></line></svg>',
+  edit:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path></svg>',
+  eye:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path><circle cx="12" cy="12" r="3"></circle></svg>',
+  x:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>',
+  undo:
+    '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7v6h6"></path><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"></path></svg>'
 };
 
 const AI_TEXT_MODEL_META = {
@@ -3195,6 +3205,7 @@ function loadAiPrefs() {
     if (['all', 'note', 'none'].includes(p.contextScope)) state.aiContextScope = p.contextScope;
     if (typeof p.includePrompts === 'boolean') state.aiIncludePrompts = p.includePrompts;
     if (typeof p.includeUnsaved === 'boolean') state.aiIncludeUnsaved = p.includeUnsaved;
+    if (typeof p.allowEdits === 'boolean') state.aiAllowEdits = p.allowEdits;
   } catch {
     // ignore
   }
@@ -3209,7 +3220,8 @@ function saveAiPrefs() {
         imageModel: state.aiImageModel,
         contextScope: state.aiContextScope,
         includePrompts: state.aiIncludePrompts,
-        includeUnsaved: state.aiIncludeUnsaved
+        includeUnsaved: state.aiIncludeUnsaved,
+        allowEdits: state.aiAllowEdits
       })
     );
   } catch {
@@ -3338,6 +3350,7 @@ function updateAiContextBadge() {
   el.aiContextNoteName.textContent = info.noteTitle;
   el.aiIncludePromptsCheck.checked = state.aiIncludePrompts;
   el.aiIncludeUnsavedCheck.checked = state.aiIncludeUnsaved;
+  if (el.aiAllowEditsCheck) el.aiAllowEditsCheck.checked = state.aiAllowEdits;
 
   el.aiContextDropdownBtn.classList.remove('scope-all', 'scope-note', 'scope-none');
   el.aiContextDropdownBtn.classList.add(`scope-${state.aiContextScope}`);
@@ -3390,6 +3403,410 @@ function setAiTab(tab) {
   el.aiTabImage.classList.toggle('hidden', tab !== 'image');
 }
 
+// Parse ```spirebound-edit ... ``` proposal blocks from assistant messages
+function parseAiMessageSegments(rawText) {
+  const text = String(rawText || '');
+  const segments = [];
+  const edits = [];
+  const regex = /```spirebound-edit[ \t]*\r?\n([\s\S]*?)```/g;
+  let lastIdx = 0;
+  let match;
+
+  while ((match = regex.exec(text)) !== null) {
+    if (match.index > lastIdx) {
+      const before = text.slice(lastIdx, match.index).trim();
+      if (before) segments.push({ type: 'markdown', text: before });
+    }
+    const jsonRaw = match[1].trim();
+    let parsed = null;
+    try {
+      parsed = JSON.parse(jsonRaw);
+    } catch {
+      // Try stripping trailing commas before } or ] as a gentle safety net
+      try {
+        parsed = JSON.parse(jsonRaw.replace(/,\s*([}\]])/g, '$1'));
+      } catch {
+        parsed = null;
+      }
+    }
+
+    if (parsed && typeof parsed === 'object' && parsed.action && parsed.noteTitle) {
+      const editIdx = edits.length;
+      const action = ['replace', 'append', 'create', 'rewrite'].includes(parsed.action)
+        ? parsed.action
+        : 'append';
+      let noteTitle = String(parsed.noteTitle).replace(/^\[\[|\]\]$/g, '').trim();
+      let folder = typeof parsed.folder === 'string' ? parsed.folder.trim().replace(/^\/+|\/+$/g, '') : '';
+      if (action === 'create' && !folder && noteTitle.includes('/')) {
+        const parts = noteTitle.split('/');
+        noteTitle = parts.pop().trim();
+        folder = parts.join('/').trim();
+      }
+      const proposal = {
+        action,
+        noteTitle,
+        folder,
+        summary: typeof parsed.summary === 'string' ? parsed.summary.trim() : '',
+        find: typeof parsed.find === 'string' ? parsed.find : '',
+        replace: typeof parsed.replace === 'string' ? parsed.replace : '',
+        content: typeof parsed.content === 'string' ? parsed.content : ''
+      };
+      edits.push(proposal);
+      segments.push({ type: 'edit', editIdx, proposal });
+    } else {
+      segments.push({ type: 'markdown', text: match[0] });
+    }
+    lastIdx = regex.lastIndex;
+  }
+
+  const tail = text.slice(lastIdx);
+  const openFenceIdx = tail.search(/```spirebound-edit\b/);
+  if (openFenceIdx !== -1) {
+    const beforeFence = tail.slice(0, openFenceIdx).trim();
+    if (beforeFence) segments.push({ type: 'markdown', text: beforeFence });
+    segments.push({ type: 'edit-streaming' });
+  } else if (tail.trim()) {
+    segments.push({ type: 'markdown', text: tail.trim() });
+  }
+
+  return { segments, edits };
+}
+
+function findNoteForEdit(proposal) {
+  const rawTitle = String(proposal.noteTitle || '').trim();
+  const baseTitle = rawTitle.includes('/') ? rawTitle.split('/').pop().trim() : rawTitle;
+  const lowerRaw = rawTitle.toLowerCase();
+  const lowerBase = baseTitle.toLowerCase();
+
+  return (
+    state.notes.find((n) => n.title.toLowerCase() === lowerRaw) ||
+    state.notes.find((n) => n.title.toLowerCase() === lowerBase) ||
+    state.notes.find((n) => `${n.folder}/${n.title}`.toLowerCase() === lowerRaw) ||
+    null
+  );
+}
+
+function findReplaceRange(content, findStr) {
+  if (!findStr) return null;
+  const src = String(content || '');
+  const exactIdx = src.indexOf(findStr);
+  if (exactIdx !== -1) {
+    return { start: exactIdx, end: exactIdx + findStr.length };
+  }
+
+  // Fallback: CRLF-tolerant line-by-line trimmed match
+  const srcLines = src.split('\n');
+  const findLines = findStr.replace(/\r\n/g, '\n').split('\n');
+  if (findLines.length === 0) return null;
+
+  for (let i = 0; i <= srcLines.length - findLines.length; i++) {
+    let allMatch = true;
+    for (let j = 0; j < findLines.length; j++) {
+      if (srcLines[i + j].trim() !== findLines[j].trim()) {
+        allMatch = false;
+        break;
+      }
+    }
+    if (allMatch) {
+      let start = 0;
+      for (let k = 0; k < i; k++) start += srcLines[k].length + 1;
+      let len = 0;
+      for (let j = 0; j < findLines.length; j++) {
+        len += srcLines[i + j].length + (j < findLines.length - 1 ? 1 : 0);
+      }
+      return { start, end: start + len };
+    }
+  }
+  return null;
+}
+
+function renderDiffLines(lines, kind, maxLines = 12) {
+  const shown = lines.slice(0, maxLines);
+  const prefix = kind === 'del' ? '− ' : '+ ';
+  let html = shown
+    .map((l) => `<div class="ai-diff-line ${kind}">${prefix}${escapeHtml(l)}</div>`)
+    .join('');
+  if (lines.length > maxLines) {
+    html += `<div class="ai-diff-line meta">… и ещё ${lines.length - maxLines} стр.</div>`;
+  }
+  return html;
+}
+
+function renderAiEditCardHtml(msg, msgIdx, editIdx, proposal) {
+  const editState = (msg.editStates && msg.editStates[editIdx]) || { status: 'pending' };
+  const targetNote = findNoteForEdit(proposal);
+  const isCreate = proposal.action === 'create' || (!targetNote && proposal.action !== 'replace');
+
+  const actionLabels = {
+    replace: { label: 'Изменение', cls: '', icon: AI_SVG.edit },
+    append: { label: 'Дополнение', cls: 'append', icon: AI_SVG.filePlus },
+    create: { label: 'Новая заметка', cls: 'create', icon: AI_SVG.filePlus },
+    rewrite: { label: 'Перезапись', cls: 'rewrite', icon: AI_SVG.edit }
+  };
+  const meta = isCreate ? actionLabels.create : actionLabels[proposal.action] || actionLabels.append;
+  const noteDisplay =
+    isCreate && proposal.folder ? `${proposal.folder}/${proposal.noteTitle}` : proposal.noteTitle;
+
+  if (editState.status === 'rejected') {
+    return `
+      <div class="ai-edit-card rejected">
+        <div class="ai-edit-rejected-bar">
+          <span>Отклонено: <strong>${escapeHtml(noteDisplay)}</strong>${proposal.summary ? ` — ${escapeHtml(proposal.summary)}` : ''}</span>
+          <button type="button" class="ai-edit-ghost-btn" data-restore-edit="${msgIdx}:${editIdx}">Вернуть</button>
+        </div>
+      </div>
+    `;
+  }
+
+  let diffHtml = '';
+  let warnHtml = '';
+  let replaceMissing = false;
+
+  if (proposal.action === 'replace') {
+    const matchRange = targetNote ? findReplaceRange(targetNote.content, proposal.find) : null;
+    if (!targetNote) {
+      warnHtml = `<div class="ai-edit-warn">${AI_SVG.alert}<span>Заметка «${escapeHtml(proposal.noteTitle)}» не найдена — будет создана новая при применении.</span></div>`;
+      replaceMissing = true;
+    } else if (!matchRange) {
+      warnHtml = `<div class="ai-edit-warn">${AI_SVG.alert}<span>Исходный фрагмент уже изменился в заметке — можно безопасно добавить новый текст в конец.</span></div>`;
+      replaceMissing = true;
+    }
+    const delLines = proposal.find ? proposal.find.split('\n') : [];
+    const addLines = proposal.replace ? proposal.replace.split('\n') : [];
+    diffHtml =
+      (delLines.length ? renderDiffLines(delLines, 'del', 10) : '') +
+      (addLines.length ? renderDiffLines(addLines, 'add', 12) : '<div class="ai-diff-line meta">(фрагмент будет удалён)</div>');
+  } else if (proposal.action === 'rewrite') {
+    const oldCount = targetNote ? String(targetNote.content || '').split('\n').length : 0;
+    const newLines = String(proposal.content || '').split('\n');
+    diffHtml =
+      `<div class="ai-diff-line meta">Перезапись заметки: было ${oldCount} стр. → станет ${newLines.length} стр.</div>` +
+      renderDiffLines(newLines, 'add', 14);
+  } else {
+    const newLines = String(proposal.content || proposal.replace || '').split('\n');
+    diffHtml = renderDiffLines(newLines, 'add', 14);
+  }
+
+  const isApplied = editState.status === 'applied';
+  const badgeHtml = isApplied
+    ? `<span class="ai-edit-badge applied">${AI_SVG.check}<span>Применено</span></span>`
+    : `<span class="ai-edit-badge ${meta.cls}">${meta.icon}<span>${meta.label}</span></span>`;
+
+  const footerHtml = isApplied
+    ? `
+      <div class="ai-edit-actions">
+        <div class="ai-edit-btn-group">
+          <button type="button" class="ai-edit-ghost-btn" data-open-edit-note="${msgIdx}:${editIdx}">${AI_SVG.eye}<span>Открыть заметку</span></button>
+        </div>
+        <div class="ai-edit-btn-group">
+          <button type="button" class="ai-edit-ghost-btn danger" data-rollback-edit="${msgIdx}:${editIdx}">${AI_SVG.undo}<span>Откатить</span></button>
+        </div>
+      </div>
+    `
+    : `
+      <div class="ai-edit-actions">
+        <div class="ai-edit-btn-group">
+          <button type="button" class="ai-edit-approve-btn" data-apply-edit="${msgIdx}:${editIdx}">
+            ${AI_SVG.check}
+            <span>${replaceMissing && targetNote ? 'Добавить в конец' : isCreate ? 'Создать заметку' : 'Применить правку'}</span>
+          </button>
+          ${targetNote ? `<button type="button" class="ai-edit-ghost-btn" data-open-edit-note="${msgIdx}:${editIdx}">${AI_SVG.eye}<span>Открыть</span></button>` : ''}
+        </div>
+        <button type="button" class="ai-edit-ghost-btn danger" data-reject-edit="${msgIdx}:${editIdx}">${AI_SVG.x}<span>Отклонить</span></button>
+      </div>
+    `;
+
+  return `
+    <div class="ai-edit-card${isApplied ? ' applied' : ''}">
+      <div class="ai-edit-head">
+        <div class="ai-edit-head-left">
+          ${badgeHtml}
+          <button type="button" class="ai-edit-note-btn" data-open-edit-note="${msgIdx}:${editIdx}" title="Перейти к заметке">${escapeHtml(noteDisplay)}</button>
+        </div>
+      </div>
+      ${proposal.summary ? `<div class="ai-edit-summary">${escapeHtml(proposal.summary)}</div>` : ''}
+      ${warnHtml}
+      <div class="ai-edit-diff">${diffHtml}</div>
+      ${footerHtml}
+    </div>
+  `;
+}
+
+async function applyAiEditProposal(msgIdx, editIdx, { silentToast = false } = {}) {
+  const msg = state.aiMessages[msgIdx];
+  if (!msg?.text) return false;
+  const { edits } = parseAiMessageSegments(msg.text);
+  const proposal = edits[editIdx];
+  if (!proposal) return false;
+
+  msg.editStates = msg.editStates || {};
+  if (msg.editStates[editIdx]?.status === 'applied') return true;
+
+  const targetNote = findNoteForEdit(proposal);
+  const isCreate = proposal.action === 'create' || (!targetNote && proposal.action !== 'replace') || (!targetNote && proposal.action === 'replace');
+
+  try {
+    if (isCreate && !targetNote) {
+      const content = proposal.content || proposal.replace || `# ${proposal.noteTitle}\n\n`;
+      const res = await api.createNote({
+        title: proposal.noteTitle,
+        folder: proposal.folder || '',
+        content
+      });
+      state.notes.push(res.note);
+      state.version = Number(res.version || state.version);
+      if (res.activity) state.activity = res.activity;
+      state.lastMutationSeq = ++state.opSeq;
+      persistLocalCache();
+
+      msg.editStates[editIdx] = {
+        status: 'applied',
+        wasCreated: true,
+        appliedNoteId: res.note.id,
+        appliedTitle: res.note.title
+      };
+      saveAiChatHistory();
+      selectNote(res.note.id);
+      renderAll(false);
+      renderAiChatMessages(false);
+      broadcastChannel?.postMessage({ type: 'PING_SYNC' });
+      if (!silentToast) showToast(`Создана заметка «${res.note.title}»`);
+      return true;
+    }
+
+    if (!targetNote) return false;
+
+    const prevContent = targetNote.content || '';
+    const prevTitle = targetNote.title;
+    let nextContent = prevContent;
+
+    if (proposal.action === 'replace') {
+      const range = findReplaceRange(prevContent, proposal.find);
+      if (range) {
+        nextContent = prevContent.slice(0, range.start) + proposal.replace + prevContent.slice(range.end);
+      } else {
+        const addition = proposal.replace || proposal.content || '';
+        const trimmed = prevContent.replace(/\s+$/, '');
+        nextContent = trimmed ? `${trimmed}\n\n${addition}` : addition;
+      }
+    } else if (proposal.action === 'rewrite') {
+      nextContent = proposal.content || prevContent;
+    } else {
+      // append
+      const addition = proposal.content || proposal.replace || '';
+      const trimmed = prevContent.replace(/\s+$/, '');
+      nextContent = trimmed ? `${trimmed}\n\n${addition}` : addition;
+    }
+
+    pushUndoSnapshot(targetNote, true);
+    targetNote.content = nextContent;
+    targetNote.updatedAt = Date.now();
+    targetNote.updatedBy = state.user?.name || targetNote.updatedBy;
+    state.lastMutationSeq = ++state.opSeq;
+    persistLocalCache();
+
+    // If user is currently viewing another note, switch to the updated note so they see the diff live
+    if (state.activeNoteId !== targetNote.id) {
+      selectNote(targetNote.id);
+    } else {
+      state.editingBlockPath = null;
+      el.markdownEditor.value = targetNote.content;
+      renderAll(false);
+    }
+
+    const res = await api.updateNote({
+      id: targetNote.id,
+      title: targetNote.title,
+      folder: targetNote.folder,
+      content: targetNote.content,
+      actionType: 'edited',
+      logActivity: true,
+      diffBaseContent: prevContent,
+      diffBaseTitle: prevTitle
+    });
+    if (res.version) state.version = Number(res.version);
+    if (res.activity) state.activity = res.activity;
+    persistLocalCache();
+    renderPresenceAndActivity();
+    broadcastChannel?.postMessage({ type: 'PING_SYNC' });
+
+    msg.editStates[editIdx] = {
+      status: 'applied',
+      wasCreated: false,
+      appliedNoteId: targetNote.id,
+      appliedTitle: targetNote.title,
+      prevContent,
+      prevTitle
+    };
+    saveAiChatHistory();
+    renderAiChatMessages(false);
+    if (!silentToast) showToast(`Правка применена к «${targetNote.title}» • Ctrl+Z отмена`);
+    return true;
+  } catch (err) {
+    showToast(err.message || 'Не удалось применить правку');
+    return false;
+  }
+}
+
+async function rollbackAiEditProposal(msgIdx, editIdx) {
+  const msg = state.aiMessages[msgIdx];
+  const st = msg?.editStates?.[editIdx];
+  if (!st || st.status !== 'applied') return;
+
+  try {
+    if (st.wasCreated && st.appliedNoteId) {
+      const res = await api.deleteNote(st.appliedNoteId);
+      state.notes = state.notes.filter((n) => n.id !== st.appliedNoteId);
+      if (res.version) state.version = Number(res.version);
+      if (res.activity) state.activity = res.activity;
+      state.lastMutationSeq = ++state.opSeq;
+      if (state.activeNoteId === st.appliedNoteId) {
+        state.activeNoteId = state.notes[0]?.id || null;
+      }
+      persistLocalCache();
+      renderAll(false);
+      renderPresenceAndActivity();
+      broadcastChannel?.postMessage({ type: 'PING_SYNC' });
+    } else if (st.appliedNoteId) {
+      const note = state.notes.find((n) => n.id === st.appliedNoteId);
+      if (note && typeof st.prevContent === 'string') {
+        const currentContent = note.content;
+        note.content = st.prevContent;
+        note.updatedAt = Date.now();
+        state.lastMutationSeq = ++state.opSeq;
+        persistLocalCache();
+        if (state.activeNoteId === note.id) {
+          state.editingBlockPath = null;
+          el.markdownEditor.value = note.content;
+        }
+        renderAll(false);
+        const res = await api.updateNote({
+          id: note.id,
+          title: note.title,
+          folder: note.folder,
+          content: note.content,
+          actionType: 'edited',
+          logActivity: true,
+          diffBaseContent: currentContent,
+          diffBaseTitle: note.title
+        });
+        if (res.version) state.version = Number(res.version);
+        if (res.activity) state.activity = res.activity;
+        persistLocalCache();
+        renderPresenceAndActivity();
+        broadcastChannel?.postMessage({ type: 'PING_SYNC' });
+      }
+    }
+
+    msg.editStates[editIdx] = { status: 'pending' };
+    saveAiChatHistory();
+    renderAiChatMessages(false);
+    showToast('Правка откачена');
+  } catch (err) {
+    showToast(err.message || 'Не удалось откатить правку');
+  }
+}
+
 function renderAiChatMessages(scrollToBottom = true) {
   if (!state.aiMessages.length) {
     const info = getContextSummaryInfo();
@@ -3404,19 +3821,19 @@ function renderAiChatMessages(scrollToBottom = true) {
       <div class="ai-empty-state">
         <div class="ai-empty-badge">${state.aiContextScope === 'all' ? AI_SVG.layers : state.aiContextScope === 'note' ? AI_SVG.fileText : AI_SVG.sparkle}<span>${escapeHtml(scopeLine)}</span></div>
         <p class="ai-empty-title">Чем помочь по Spirebound?</p>
-        <p class="ai-empty-sub">Gemini видит все заметки и свежие правки команды на сайте, помнит весь диалог и умеет вставлять ответы в заметку одним кликом.</p>
+        <p class="ai-empty-sub">Gemini видит все заметки и правки команды, а также умеет предлагать точечные изменения и новые заметки — они применяются только после вашего подтверждения.</p>
         <div class="ai-chips">
-          <button type="button" class="ai-chip" data-ai-preset="Изучи все заметки проекта Spirebound и придумай 4 новых игровых режима (Порча — очистка окрестностей Шпиля, ТД, Рейд мировых боссов и ещё один оригинальный), увязав их с Приютом и классами">
-            ${AI_SVG.compass}
-            <span>Придумать режимы игры</span>
+          <button type="button" class="ai-chip" data-ai-preset="Придумай 4 новых игровых режима для Spirebound (Порча — очистка окрестностей Шпиля, ТД, Рейд мировых боссов и ещё один оригинальный) и предложи правку, чтобы добавить их в заметку Game Idea">
+            ${AI_SVG.edit}
+            <span>Дополнить Game Idea режимами</span>
           </button>
           <button type="button" class="ai-chip" data-ai-preset="Проанализируй все заметки сайта Spirebound и найди слабые места, пробелы в механиках или идеи, которые стоит связать между собой">
             ${AI_SVG.search}
             <span>Разбор всей базы сайта</span>
           </button>
-          <button type="button" class="ai-chip" data-ai-preset="Опираясь на классы, подклассы и 4-слойную систему реликвий на сайте, придумай 5 ярких синергий и фласок">
+          <button type="button" class="ai-chip" data-ai-preset="Проработай систему Фласок под 4-слойную систему реликвий и предложи правку для заметки Relics & Synergies">
             ${AI_SVG.sparkle}
-            <span>5 синергий и фласок</span>
+            <span>Дописать Фласки в заметку</span>
           </button>
           <button type="button" class="ai-chip" data-ai-preset="Спроектируй модульную архитектуру и рабочий пример кода Luau для Roblox по текущей открытой заметке с учётом остальных систем сайта">
             ${AI_SVG.code}
@@ -3466,14 +3883,52 @@ function renderAiChatMessages(scrollToBottom = true) {
         `;
       }
 
-      const bodyHtml = m.text
-        ? `${renderMarkdown(m.text, state.notes)}${m.streaming ? '<span class="chat-cursor"></span>' : ''}`
-        : `<div class="chat-streaming-status"><span class="status-dot status-dot-sync"></span><span>${escapeHtml(m.status || 'Печатает...')}</span></div>`;
+      let bodyHtml;
+      let hasEdits = false;
+      let pendingEditsCount = 0;
+
+      if (!m.text) {
+        bodyHtml = `<div class="chat-streaming-status"><span class="status-dot status-dot-sync"></span><span>${escapeHtml(m.status || 'Печатает...')}</span></div>`;
+      } else {
+        const parsed = parseAiMessageSegments(m.text);
+        hasEdits = parsed.edits.length > 0;
+        pendingEditsCount = parsed.edits.filter(
+          (_e, eIdx) => !m.editStates?.[eIdx] || m.editStates[eIdx].status === 'pending'
+        ).length;
+
+        bodyHtml = parsed.segments
+          .map((seg) => {
+            if (seg.type === 'markdown') {
+              return renderMarkdown(seg.text, state.notes);
+            }
+            if (seg.type === 'edit-streaming') {
+              return `<div class="ai-edit-card streaming"><span class="status-dot status-dot-sync"></span><span>Готовлю правку заметки...</span></div>`;
+            }
+            if (seg.type === 'edit') {
+              return renderAiEditCardHtml(m, idx, seg.editIdx, seg.proposal);
+            }
+            return '';
+          })
+          .join('');
+
+        if (!m.streaming && pendingEditsCount > 1) {
+          bodyHtml += `
+            <div class="ai-batch-bar">
+              <span>Предложено правок: <strong>${pendingEditsCount}</strong></span>
+              <button type="button" class="ai-edit-approve-btn" data-apply-all-edits="${idx}">${AI_SVG.check}<span>Применить все (${pendingEditsCount})</span></button>
+            </div>
+          `;
+        }
+
+        if (m.streaming) {
+          bodyHtml += '<span class="chat-cursor"></span>';
+        }
+      }
 
       const actionsHtml =
         !m.streaming && m.text
           ? `<div class="chat-msg-actions">
-              <button type="button" class="chat-act-btn primary" data-insert-msg="${idx}">${AI_SVG.filePlus}<span>В заметку</span></button>
+              ${!hasEdits ? `<button type="button" class="chat-act-btn primary" data-insert-msg="${idx}">${AI_SVG.filePlus}<span>В заметку</span></button>` : ''}
               <button type="button" class="chat-act-btn" data-copy-msg="${idx}">${AI_SVG.copy}<span>Копировать</span></button>
             </div>`
           : '';
@@ -3615,6 +4070,7 @@ async function sendAiChatMessage(overridePrompt = '') {
         contextScope: state.aiContextScope,
         includePrompts: state.aiIncludePrompts,
         includeUnsaved: state.aiIncludeUnsaved,
+        allowEdits: state.aiAllowEdits,
         contextVaultVersion: state.aiContextVaultVersion,
         contextKey: state.aiContextKey,
         noteId: note?.id || '',
@@ -3759,6 +4215,16 @@ el.aiIncludeUnsavedCheck.addEventListener('change', () => {
   updateAiContextBadge();
 });
 
+el.aiAllowEditsCheck.addEventListener('change', () => {
+  state.aiAllowEdits = el.aiAllowEditsCheck.checked;
+  saveAiPrefs();
+  showToast(
+    state.aiAllowEdits
+      ? 'ИИ может предлагать правки (с подтверждением)'
+      : 'ИИ в режиме «только чтение»'
+  );
+});
+
 el.aiImageModelDropdownBtn.addEventListener('click', (e) => {
   e.stopPropagation();
   toggleAiDropdown(el.aiImageModelDropdown, el.aiImageModelDropdownBtn, el.aiImageModelMenu);
@@ -3840,8 +4306,90 @@ el.aiChatInput.addEventListener('keydown', (e) => {
   }
 });
 
-// Delegated clicks inside Chat Messages (starter chips, + В заметку, Копировать, Повторить, [[wikilinks]])
-el.aiChatMessages.addEventListener('click', (e) => {
+// Delegated clicks inside Chat Messages (starter chips, edit approvals, + В заметку, Копировать, Повторить, [[wikilinks]])
+el.aiChatMessages.addEventListener('click', async (e) => {
+  const applyEditBtn = e.target.closest('[data-apply-edit]');
+  if (applyEditBtn) {
+    const [mIdx, eIdx] = applyEditBtn.dataset.applyEdit.split(':').map(Number);
+    applyEditBtn.disabled = true;
+    await applyAiEditProposal(mIdx, eIdx);
+    return;
+  }
+
+  const applyAllBtn = e.target.closest('[data-apply-all-edits]');
+  if (applyAllBtn) {
+    const mIdx = Number(applyAllBtn.dataset.applyAllEdits);
+    const msg = state.aiMessages[mIdx];
+    if (!msg?.text) return;
+    applyAllBtn.disabled = true;
+    const { edits } = parseAiMessageSegments(msg.text);
+    let appliedCount = 0;
+    for (let i = 0; i < edits.length; i++) {
+      if (!msg.editStates?.[i] || msg.editStates[i].status === 'pending') {
+        const ok = await applyAiEditProposal(mIdx, i, { silentToast: true });
+        if (ok) appliedCount++;
+      }
+    }
+    if (appliedCount > 0) showToast(`Применено правок: ${appliedCount}`);
+    return;
+  }
+
+  const rejectEditBtn = e.target.closest('[data-reject-edit]');
+  if (rejectEditBtn) {
+    const [mIdx, eIdx] = rejectEditBtn.dataset.rejectEdit.split(':').map(Number);
+    const msg = state.aiMessages[mIdx];
+    if (msg) {
+      msg.editStates = msg.editStates || {};
+      msg.editStates[eIdx] = { status: 'rejected' };
+      saveAiChatHistory();
+      renderAiChatMessages(false);
+    }
+    return;
+  }
+
+  const restoreEditBtn = e.target.closest('[data-restore-edit]');
+  if (restoreEditBtn) {
+    const [mIdx, eIdx] = restoreEditBtn.dataset.restoreEdit.split(':').map(Number);
+    const msg = state.aiMessages[mIdx];
+    if (msg?.editStates?.[eIdx]) {
+      msg.editStates[eIdx] = { status: 'pending' };
+      saveAiChatHistory();
+      renderAiChatMessages(false);
+    }
+    return;
+  }
+
+  const rollbackBtn = e.target.closest('[data-rollback-edit]');
+  if (rollbackBtn) {
+    const [mIdx, eIdx] = rollbackBtn.dataset.rollbackEdit.split(':').map(Number);
+    rollbackBtn.disabled = true;
+    await rollbackAiEditProposal(mIdx, eIdx);
+    return;
+  }
+
+  const openEditNoteBtn = e.target.closest('[data-open-edit-note]');
+  if (openEditNoteBtn) {
+    const [mIdx, eIdx] = openEditNoteBtn.dataset.openEditNote.split(':').map(Number);
+    const msg = state.aiMessages[mIdx];
+    if (!msg?.text) return;
+    const st = msg.editStates?.[eIdx];
+    if (st?.appliedNoteId) {
+      const n = state.notes.find((x) => x.id === st.appliedNoteId);
+      if (n) {
+        selectNote(n.id);
+        return;
+      }
+    }
+    const { edits } = parseAiMessageSegments(msg.text);
+    const proposal = edits[eIdx];
+    if (proposal) {
+      const target = findNoteForEdit(proposal);
+      if (target) selectNote(target.id);
+      else showToast(`Заметка «${proposal.noteTitle}» ещё не создана`);
+    }
+    return;
+  }
+
   const chip = e.target.closest('[data-ai-preset]');
   if (chip) {
     sendAiChatMessage(chip.dataset.aiPreset);
