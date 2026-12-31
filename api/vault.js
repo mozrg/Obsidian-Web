@@ -1,0 +1,63 @@
+import { readJsonBody, requireAuth, sendJson } from './_lib/auth.js';
+import {
+  getActivityList,
+  getOnlineUsers,
+  getStorageMode,
+  getVaultData,
+  importVaultNotes,
+  resetVaultToSeed
+} from './_lib/store.js';
+
+export default async function handler(req, res) {
+  const session = requireAuth(req, res);
+  if (!session) return;
+
+  try {
+    if (req.method === 'GET') {
+      const [vault, onlineUsers, activity] = await Promise.all([
+        getVaultData(),
+        getOnlineUsers(),
+        getActivityList()
+      ]);
+      return sendJson(res, 200, {
+        vaultName: 'Spirebound',
+        version: vault.version,
+        notes: vault.notes,
+        onlineUsers,
+        activity,
+        storageMode: getStorageMode(),
+        user: session
+      });
+    }
+
+    if (req.method === 'POST') {
+      const body = await readJsonBody(req);
+      if (body.action === 'reset') {
+        const { vault, activity } = await resetVaultToSeed(session);
+        return sendJson(res, 200, {
+          version: vault.version,
+          notes: vault.notes,
+          activity,
+          storageMode: getStorageMode()
+        });
+      }
+
+      if (body.action === 'import' && Array.isArray(body.notes) && body.notes.length > 0) {
+        const { vault, activity } = await importVaultNotes(session, body.notes);
+        return sendJson(res, 200, {
+          version: vault.version,
+          notes: vault.notes,
+          activity,
+          storageMode: getStorageMode()
+        });
+      }
+
+      return sendJson(res, 400, { error: 'Некорректное действие для хранилища' });
+    }
+
+    return sendJson(res, 405, { error: 'Method not allowed' });
+  } catch (err) {
+    console.error('/api/vault error:', err);
+    return sendJson(res, 500, { error: 'Ошибка сервера при работе с хранилищем' });
+  }
+}

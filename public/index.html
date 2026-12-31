@@ -1,0 +1,364 @@
+<!DOCTYPE html>
+<html lang="ru" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Spirebound — Obsidian Web (Live)</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="/styles.css" />
+  <!-- Mermaid for live diagram rendering in Markdown preview -->
+  <script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js" defer></script>
+</head>
+<body>
+  <!-- ==================== ACCESS GATE (PASSWORD: pathofexile2) ==================== -->
+  <section id="authGate" class="auth-gate" aria-label="Вход в хранилище Spirebound">
+    <div class="auth-card">
+      <div class="auth-brand">
+        <div class="brand-mark" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+            <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"></polygon>
+            <polyline points="12 22 12 12 21 7"></polyline>
+            <polyline points="12 12 3 7"></polyline>
+          </svg>
+        </div>
+        <div>
+          <h1 class="auth-title">Spirebound Vault</h1>
+          <p class="auth-subtitle">Совместная база знаний Obsidian в реальном времени</p>
+        </div>
+      </div>
+
+      <form id="authForm" class="auth-form" autocomplete="off">
+        <div class="field">
+          <label for="authNameInput">Ваше имя (видят участники онлайн)</label>
+          <input id="authNameInput" type="text" maxlength="28" required placeholder="Например: Miver" />
+        </div>
+
+        <div class="field">
+          <span class="field-label">Цвет вашего маркера</span>
+          <div id="authColorPicker" class="color-picker" role="radiogroup" aria-label="Цвет маркера"></div>
+        </div>
+
+        <div class="field">
+          <label for="authPasswordInput">Код доступа</label>
+          <div class="password-wrap">
+            <input id="authPasswordInput" type="password" required placeholder="Введите код доступа" autocomplete="current-password" />
+            <button type="button" id="togglePasswordBtn" class="icon-btn" aria-label="Показать или скрыть пароль" title="Показать пароль">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                <circle cx="12" cy="12" r="3"></circle>
+              </svg>
+            </button>
+          </div>
+        </div>
+
+        <div id="authError" class="auth-error hidden" role="alert"></div>
+
+        <button type="submit" id="authSubmitBtn" class="btn-primary btn-full">
+          Войти в хранилище
+        </button>
+      </form>
+    </div>
+  </section>
+
+  <!-- ==================== MAIN WORKSPACE ==================== -->
+  <div id="appShell" class="app-shell hidden">
+    <div id="mobileOverlay" class="mobile-overlay hidden" aria-hidden="true"></div>
+
+    <div class="workspace-row">
+      <!-- ==================== LEFT SIDEBAR (FOLDER TREE & TAGS) ==================== -->
+      <aside id="leftSidebar" class="sidebar sidebar-left" aria-label="Проводник заметок">
+        <div class="sidebar-header">
+          <div class="brand-inline">
+            <div class="brand-mark brand-mark-sm" aria-hidden="true">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+                <polygon points="12 2 21 7 21 17 12 22 3 17 3 7 12 2"></polygon>
+                <polyline points="12 22 12 12 21 7"></polyline>
+                <polyline points="12 12 3 7"></polyline>
+              </svg>
+            </div>
+            <div class="brand-text">
+              <span class="brand-name">Spirebound</span>
+              <span class="brand-meta" id="vaultCountMeta">0 заметок</span>
+            </div>
+          </div>
+          <button id="newNoteBtn" type="button" class="btn-accent-sm" title="Создать новую заметку (Ctrl+Alt+N)">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg>
+            <span>Новая</span>
+          </button>
+        </div>
+
+        <div class="sidebar-search">
+          <div class="search-wrap">
+            <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="8"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <input id="searchInput" type="search" placeholder="Поиск или Ctrl+K..." aria-label="Поиск заметок" />
+            <button id="clearSearchBtn" type="button" class="search-clear hidden" aria-label="Очистить поиск">✕</button>
+          </div>
+          <div id="activeTagFilter" class="active-tag-chip hidden">
+            <span>Тег: <strong id="activeTagName"></strong></span>
+            <button id="clearTagFilterBtn" type="button" aria-label="Сбросить фильтр по тегу">✕</button>
+          </div>
+        </div>
+
+        <div class="sidebar-scroll">
+          <div class="section-heading">
+            <span>Хранилище</span>
+            <button id="collapseFoldersBtn" type="button" class="text-btn" title="Свернуть или развернуть все папки">Папки</button>
+          </div>
+          <nav id="folderTree" class="folder-tree" aria-label="Дерево заметок"></nav>
+
+          <div class="section-heading section-heading-spaced">
+            <span>Теги</span>
+          </div>
+          <div id="tagsList" class="tags-list"></div>
+        </div>
+
+        <div class="sidebar-footer">
+          <div class="footer-btn-grid">
+            <button id="exportJsonBtn" type="button" class="btn-secondary" title="Скачать всю базу в JSON">Экспорт JSON</button>
+            <button id="importJsonBtn" type="button" class="btn-secondary" title="Импортировать базу из JSON">Импорт</button>
+            <input id="importFileInput" type="file" accept=".json" class="hidden" />
+          </div>
+          <div class="footer-btn-grid">
+            <button id="exportMdBtn" type="button" class="btn-ghost" title="Скачать активную заметку как .md">Скачать .md</button>
+            <button id="resetVaultBtn" type="button" class="btn-ghost btn-danger-hover" title="Сбросить к исходному Spirebound">Сброс базы</button>
+          </div>
+          <div class="user-card">
+            <div class="user-card-info">
+              <span id="currentUserDot" class="presence-dot"></span>
+              <span id="currentUserName" class="user-card-name">—</span>
+            </div>
+            <button id="logoutBtn" type="button" class="text-btn" title="Выйти и сменить имя">Выйти</button>
+          </div>
+        </div>
+      </aside>
+
+      <!-- ==================== CENTER WORKSPACE ==================== -->
+      <main class="main-pane">
+        <header class="topbar">
+          <div class="topbar-left">
+            <button id="toggleLeftBtn" type="button" class="icon-btn" title="Переключить проводник" aria-label="Переключить проводник">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"></rect><line x1="9" y1="3" x2="9" y2="21"></line></svg>
+            </button>
+
+            <div class="note-identity">
+              <input id="noteFolderInput" type="text" class="folder-input" placeholder="Корень" title="Папка заметки (например: Spirebound/Systems)" aria-label="Папка заметки" />
+              <span class="path-sep" aria-hidden="true">/</span>
+              <input id="noteTitleInput" type="text" class="title-input" placeholder="Название заметки..." aria-label="Название заметки" />
+            </div>
+          </div>
+
+          <div class="topbar-right">
+            <!-- Live Online Users Strip -->
+            <button id="onlineStripBtn" type="button" class="online-strip" title="Открыть панель «Кто что делает»">
+              <span class="live-beacon" aria-hidden="true"></span>
+              <span id="onlineAvatars" class="avatar-stack"></span>
+              <span id="onlineCountLabel" class="online-count">1 онлайн</span>
+            </button>
+
+            <div class="mode-switch" role="tablist" aria-label="Режим просмотра">
+              <button type="button" role="tab" data-mode="split" class="mode-btn">Сплит</button>
+              <button type="button" role="tab" data-mode="edit" class="mode-btn">Редактор</button>
+              <button type="button" role="tab" data-mode="preview" class="mode-btn">Просмотр</button>
+              <button type="button" role="tab" data-mode="graph" class="mode-btn">Граф</button>
+            </div>
+
+            <button id="toggleRightBtn" type="button" class="icon-btn" title="Граф и активность" aria-label="Граф и активность">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"></rect><line x1="15" y1="3" x2="15" y2="21"></line></svg>
+            </button>
+          </div>
+        </header>
+
+        <!-- Live Collaborators on Current Note Banner -->
+        <div id="collabBanner" class="collab-banner hidden" role="status"></div>
+
+        <!-- Formatting Toolbar -->
+        <div id="formattingToolbar" class="toolbar" aria-label="Форматирование Markdown">
+          <button type="button" data-wrap-before="**" data-wrap-after="**" class="tb-btn tb-bold" title="Жирный">B</button>
+          <button type="button" data-wrap-before="*" data-wrap-after="*" class="tb-btn tb-italic" title="Курсив">I</button>
+          <button type="button" data-wrap-before="==" data-wrap-after="==" class="tb-btn" title="Выделение ==текст==">==</button>
+          <span class="tb-sep"></span>
+          <button type="button" data-prefix="## " class="tb-btn" title="Заголовок H2">H2</button>
+          <button type="button" data-prefix="### " class="tb-btn" title="Заголовок H3">H3</button>
+          <span class="tb-sep"></span>
+          <button type="button" data-wrap-before="`" data-wrap-after="`" class="tb-btn tb-mono" title="Код">&lt;/&gt;</button>
+          <button type="button" data-prefix="- [ ] " class="tb-btn" title="Чекбокс задачи">☑ Задача</button>
+          <button type="button" data-prefix="> [!tip] " class="tb-btn" title="Obsidian Callout">Callout</button>
+          <button type="button" id="insertTableBtn" class="tb-btn" title="Вставить таблицу">Таблица</button>
+          <span class="tb-sep"></span>
+          <button type="button" data-wrap-before="[[" data-wrap-after="]]" class="tb-btn tb-wikilink" title="Вики-ссылка">[[Ссылка]]</button>
+          <button type="button" id="quickSwitcherBtn" class="tb-btn tb-right" title="Быстрый переход (Ctrl+K)">⌘ Быстрый переход</button>
+        </div>
+
+        <!-- Editor / Preview / Full Graph -->
+        <div class="panes-container">
+          <div id="editorPane" class="editor-pane">
+            <textarea
+              id="markdownEditor"
+              class="markdown-editor"
+              spellcheck="false"
+              placeholder="Пишите в Obsidian Markdown... Используйте [[Название]], #теги, > [!tip] и ```mermaid"
+              aria-label="Редактор Markdown"
+            ></textarea>
+          </div>
+
+          <div id="previewPane" class="preview-pane">
+            <article id="markdownPreview" class="md-preview"></article>
+          </div>
+
+          <div id="fullGraphPane" class="full-graph-pane hidden">
+            <canvas id="fullGraphCanvas" class="graph-canvas"></canvas>
+            <div class="graph-hint">Перетаскивайте узлы • Клик — открыть заметку • Колёсико — масштаб • Цветные кольца — участники онлайн</div>
+            <div class="graph-controls">
+              <button type="button" id="graphZoomInBtn" class="btn-secondary" title="Приблизить">+</button>
+              <button type="button" id="graphZoomOutBtn" class="btn-secondary" title="Отдалить">−</button>
+              <button type="button" id="graphResetBtn" class="btn-secondary" title="Сбросить камеру">Сброс</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Status Bar -->
+        <footer class="statusbar">
+          <div class="status-left">
+            <span id="statusWords">0 слов</span>
+            <span id="statusLinks">0 ссылок</span>
+            <span id="statusEditedBy" class="status-edited-by"></span>
+          </div>
+          <div class="status-right">
+            <button type="button" id="storageBadgeBtn" class="storage-badge" title="Режим облачного хранилища">
+              <span id="storageDot" class="status-dot"></span>
+              <span id="storageLabel">Подключение...</span>
+            </button>
+            <span class="sync-indicator">
+              <span id="syncDot" class="status-dot status-dot-ok"></span>
+              <span id="syncStatusText">Синхронизировано</span>
+            </span>
+          </div>
+        </footer>
+      </main>
+
+      <!-- ==================== RIGHT SIDEBAR (GRAPH + LIVE ACTIVITY + LINKS) ==================== -->
+      <aside id="rightSidebar" class="sidebar sidebar-right" aria-label="Граф и активность команды">
+        <div class="mini-graph-box">
+          <div class="panel-header">
+            <span class="panel-title">Граф связей</span>
+            <div class="panel-actions">
+              <button type="button" id="miniGraphResetBtn" class="icon-btn icon-btn-sm" title="Сбросить вид">↺</button>
+              <button type="button" id="miniGraphExpandBtn" class="icon-btn icon-btn-sm" title="Граф на весь экран">⤢</button>
+            </div>
+          </div>
+          <div class="mini-graph-canvas-wrap">
+            <canvas id="miniGraphCanvas" class="graph-canvas"></canvas>
+          </div>
+        </div>
+
+        <div class="right-tabs" role="tablist">
+          <button type="button" role="tab" id="tabLiveBtn" class="right-tab active" data-tab="live">
+            Кто что делает
+            <span id="tabOnlineBadge" class="tab-badge">1</span>
+          </button>
+          <button type="button" role="tab" id="tabLinksBtn" class="right-tab" data-tab="links">
+            Связи и план
+            <span id="backlinksCount" class="tab-badge">0</span>
+          </button>
+        </div>
+
+        <!-- TAB 1: LIVE PRESENCE & ACTIVITY FEED -->
+        <div id="rightTabLive" class="right-tab-content">
+          <div class="panel-block">
+            <div class="panel-subhead">Участники онлайн</div>
+            <div id="onlineUsersList" class="online-list"></div>
+          </div>
+          <div class="panel-block">
+            <div class="panel-subhead">Лента действий</div>
+            <div id="activityFeed" class="activity-feed"></div>
+          </div>
+        </div>
+
+        <!-- TAB 2: BACKLINKS & OUTLINE -->
+        <div id="rightTabLinks" class="right-tab-content hidden">
+          <div class="panel-block">
+            <div class="panel-subhead">Обратные ссылки</div>
+            <div id="backlinksList" class="backlinks-list"></div>
+          </div>
+          <div class="panel-block">
+            <div class="panel-subhead">Оглавление</div>
+            <div id="outlineList" class="outline-list"></div>
+          </div>
+        </div>
+      </aside>
+    </div>
+  </div>
+
+  <!-- ==================== QUICK SWITCHER MODAL (Ctrl+K) ==================== -->
+  <div id="quickSwitcherModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Быстрый переход к заметке">
+    <div class="modal-card modal-switcher">
+      <input id="quickSwitcherInput" type="text" class="switcher-input" placeholder="Начните вводить название заметки..." />
+      <div id="quickSwitcherList" class="switcher-list"></div>
+    </div>
+  </div>
+
+  <!-- ==================== NEW NOTE MODAL ==================== -->
+  <div id="newNoteModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Создать заметку">
+    <div class="modal-card">
+      <h2 class="modal-title">Новая заметка</h2>
+      <form id="newNoteForm" class="auth-form">
+        <div class="field">
+          <label for="newNoteTitleInput">Название</label>
+          <input id="newNoteTitleInput" type="text" required placeholder="Например: Система Фласок" />
+        </div>
+        <div class="field">
+          <label for="newNoteFolderInput">Папка (пусто — корень)</label>
+          <input id="newNoteFolderInput" type="text" list="folderSuggestions" placeholder="Spirebound/Systems" />
+          <datalist id="folderSuggestions"></datalist>
+        </div>
+        <div class="modal-actions">
+          <button type="button" id="cancelNewNoteBtn" class="btn-secondary">Отмена</button>
+          <button type="submit" class="btn-primary">Создать</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- ==================== CONFIRM MODAL ==================== -->
+  <div id="confirmModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Подтверждение">
+    <div class="modal-card">
+      <h2 id="confirmTitle" class="modal-title">Подтверждение</h2>
+      <p id="confirmMessage" class="modal-text"></p>
+      <div class="modal-actions">
+        <button type="button" id="confirmCancelBtn" class="btn-secondary">Отмена</button>
+        <button type="button" id="confirmOkBtn" class="btn-danger">Подтвердить</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== CLOUD STORAGE INFO MODAL ==================== -->
+  <div id="storageInfoModal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-label="Настройка облачного мультиплеера Vercel">
+    <div class="modal-card modal-wide">
+      <h2 class="modal-title">Облачная синхронизация в реальном времени</h2>
+      <p id="storageInfoSummary" class="modal-text"></p>
+      <div class="setup-steps">
+        <p><strong>Как включить постоянное облако на Vercel (30 секунд, бесплатно):</strong></p>
+        <ol>
+          <li>Откройте проект в <strong>Vercel Dashboard → Storage</strong>.</li>
+          <li>Нажмите <strong>Create Database → Upstash Redis</strong> и привяжите к этому проекту.</li>
+          <li>Vercel автоматически добавит переменные <code>UPSTASH_REDIS_REST_URL</code> и <code>UPSTASH_REDIS_REST_TOKEN</code> — просто сделайте <strong>Redeploy</strong>.</li>
+        </ol>
+        <p class="modal-hint">После этого все правки, новые заметки, участники онлайн и лента действий сохраняются навсегда и синхронизируются между всеми устройствами в реальном времени.</p>
+      </div>
+      <div class="modal-actions">
+        <button type="button" id="closeStorageInfoBtn" class="btn-primary">Понятно</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Notification -->
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
